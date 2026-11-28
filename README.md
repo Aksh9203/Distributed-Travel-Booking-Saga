@@ -135,6 +135,13 @@ The booking path does not wait for email. The state machine has no SNS or SES st
 3. `TravelNotificationQueue` is subscribed to the topic.
 4. [`NotificationConsumerHandler`](travel-workers/src/main/java/com/travel/workers/NotificationConsumerHandler.java) reads batches from the queue, removes the SNS envelope, and sends an HTML and text email through SES. It escapes every payload field before it puts the field in the HTML.
 
+The consumer emails only two event types, so each booking sends one email:
+
+- `BOOKING_CONFIRMED`, written by `Book Hotel`, the last booking step. It carries the destination, flight number, hotel reference, transaction ID, and amount.
+- `PAYMENT_REFUNDED`, written by `Refund Payment`, the last undo step. It carries the destination, transaction ID, and amount.
+
+The other events (`PAYMENT_COMPLETED`, `FLIGHT_BOOKED`, `FLIGHT_CANCELLED`, `HOTEL_CANCELLED`) still go to SNS, and the consumer does not email them. A declined payment sends no email.
+
 A message with no `userEmail` is skipped. When one send fails, the consumer reports only that message as failed (`ReportBatchItemFailures`). SQS then delivers only that message again. After 3 failed deliveries, SQS moves the message to `TravelNotificationDLQ`.
 
 Moving messages from the DLQ back to the main queue is a manual step. See [Redrive the DLQ](infrastructure/README.md#redrive-the-dlq).
@@ -155,6 +162,7 @@ An amount of exactly `1000` is accepted.
 
 - **No idempotency.** A second booking with the same `bookingId` overwrites the first payment record. If that second booking then fails, the refund marks the first booking as refunded.
 - **The relay can lose events.** The SAM template's stream mapping retries a failed batch 3 times and has no `OnFailure` destination. After the retries run out, those records are dropped.
+- **A customer can get a confirmation and then a refund email.** If `Book Hotel` writes its records and its task then fails, for example on a timeout, the run rolls back after the `BOOKING_CONFIRMED` event is already written.
 - **The relay can send an event twice.** A retried batch publishes again the records that already went out, so a customer can get a duplicate email.
 - **Missing input fields fail the run before any step.** If the input has no `destination`, for example, Step Functions raises `States.Runtime`. A `Catch` cannot handle that error. The run fails at `Process Payment` without calling the Lambda function, so nothing is written.
 - **The SAM template is unverified.** It has never been deployed. Four problems are known:
@@ -224,11 +232,11 @@ mvn -B verify
 
 CI runs the same two commands on every pull request and on every push to `main`. The worker tests check these things:
 
-- `SagaCompensationTest` runs the state machine definition against the real handlers and an in-memory DynamoDB mock. It covers the success path, each failure trigger, and undo steps that fail once or keep failing.
+- `SagaCompensationTest` runs the state machine definition against the real handlers and an in-memory DynamoDB mock. It covers the success path, each failure trigger, and undo steps that fail once or keep failing. It also feeds each booking's events through the consumer and checks that the success path and both rollbacks send exactly one email.
 - `WorkersOutboxTest` checks that a payment, a refund, a flight booking, and a hotel booking each send one `TransactWriteItems` request with the business record and the event record. It also checks that `ttl` is 7 days after `createdAt`.
 - `OutboxRelayHandlerTest` checks that the relay publishes `INSERT` records with the three message attributes, and skips `MODIFY` records.
-- `NotificationConsumerHandlerTest` checks SNS envelope removal, HTML escaping, skipped messages with no email, and per-message failure reports.
-- `PaymentAmountTest`, `HandlerActionTest`, `CompensationNotificationTest`, and `CancelNothingBookedTest` check decimal amounts, unknown actions, emails for undo events, and undo steps on bookings that were never written.
+- `NotificationConsumerHandlerTest` checks SNS envelope removal, HTML escaping, skipped messages with no email, events that are not emailed, and per-message failure reports.
+- `PaymentAmountTest`, `HandlerActionTest`, `CompensationNotificationTest`, and `CancelNothingBookedTest` check decimal amounts, unknown actions, that only `Refund Payment` emails the customer during a rollback, and undo steps on bookings that were never written.
 
 ## Run travel-api
 

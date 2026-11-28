@@ -76,7 +76,7 @@ public class HotelHandler implements RequestHandler<Map<String, Object>, HotelRe
         String hotelNumber = "HL-" + (int) (Math.random() * 100);
         context.getLogger().log("Hotel Number is: " + hotelNumber);
 
-        saveBookingStatusAndOutbox(bookingId, userId, userEmail, destination, hotelNumber, "CONFIRMED");
+        saveBookingStatusAndOutbox(bookingId, userId, userEmail, destination, hotelNumber, "CONFIRMED", input);
         return new HotelResponse(bookingId, "SUCCESS", "Hotel Booked", hotelNumber);
     }
 
@@ -98,7 +98,8 @@ public class HotelHandler implements RequestHandler<Map<String, Object>, HotelRe
         return new HotelResponse(bookingId, "SUCCESS", "Hotel Cancelled (Compensated)", hotelNumber);
     }
 
-    private void saveBookingStatusAndOutbox(String bookingId, String user, String userEmail, String dest, String hotel, String status) {
+    private void saveBookingStatusAndOutbox(String bookingId, String user, String userEmail, String dest, String hotel, String status,
+                                            Map<String, Object> input) {
         Map<String, AttributeValue> item = new HashMap<>();
         item.put("booking_id", AttributeValue.builder().s(bookingId).build());
 
@@ -120,11 +121,15 @@ public class HotelHandler implements RequestHandler<Map<String, Object>, HotelRe
         outboxPayload.put("destination", dest);
         outboxPayload.put("hotelNumber", hotel);
         outboxPayload.put("status", status);
-        outboxPayload.put("eventType", "HOTEL_BOOKED");
+        // Book Hotel is the last forward step, so its event is the booking summary: the one email a customer gets.
+        for (String field : new String[] {"amount", "transactionId", "flightNumber"}) {
+            if (input.get(field) != null) outboxPayload.put(field, input.get(field));
+        }
+        outboxPayload.put("eventType", "BOOKING_CONFIRMED");
 
         TransactWriteItem outboxItem = OutboxHelper.buildOutboxTransactItem(
                 bookingId,
-                "HOTEL_BOOKED",
+                "BOOKING_CONFIRMED",
                 outboxPayload
         );
 

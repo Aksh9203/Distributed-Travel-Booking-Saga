@@ -91,7 +91,7 @@ public class PaymentHandler implements RequestHandler<Map<String, Object>, Payme
 
         context.getLogger().log("Compensating Transaction: Refunding Payment for Booking ID: " + bookingId);
 
-        updateStatusToRefundedAndOutbox(bookingId, transactionId, amount, userEmail);
+        updateStatusToRefundedAndOutbox(bookingId, transactionId, amount, userEmail, (String) input.get("destination"));
         return new PaymentResponse(bookingId, "SUCCESS", "PAYMENT REFUNDED", transactionId, amount);
     }
 
@@ -135,7 +135,8 @@ public class PaymentHandler implements RequestHandler<Map<String, Object>, Payme
         dynamoDb.transactWriteItems(request);
     }
 
-    private void updateStatusToRefundedAndOutbox(String bookingId, String transactionId, BigDecimal amount, String userEmail) {
+    private void updateStatusToRefundedAndOutbox(String bookingId, String transactionId, BigDecimal amount, String userEmail,
+                                                 String destination) {
         Map<String, AttributeValue> key = new HashMap<>();
         key.put("booking_id", AttributeValue.builder().s(bookingId).build());
 
@@ -152,6 +153,7 @@ public class PaymentHandler implements RequestHandler<Map<String, Object>, Payme
         outboxPayload.put("transactionId", transactionId);
         outboxPayload.put("amount", amount);
         if (userEmail != null) outboxPayload.put("userEmail", userEmail);
+        if (destination != null) outboxPayload.put("destination", destination);
         outboxPayload.put("status", "REFUNDED");
         outboxPayload.put("eventType", "PAYMENT_REFUNDED");
 

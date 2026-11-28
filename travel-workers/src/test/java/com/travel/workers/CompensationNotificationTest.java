@@ -26,7 +26,7 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.*;
 
-/** A customer whose booking rolls back must be emailed, given the exact Parameters the ASL compensation states produce. */
+/** A customer whose booking rolls back gets one email, from Refund Payment, given the exact Parameters the ASL compensation states produce. */
 public class CompensationNotificationTest {
 
     private static final ObjectMapper MAPPER = new ObjectMapper();
@@ -54,7 +54,7 @@ public class CompensationNotificationTest {
 
     @ParameterizedTest
     @ValueSource(strings = {"Undo Flight", "Refund Payment"})
-    void compensationStateEmailsCustomer(String stateName) throws Exception {
+    void onlyRefundPaymentEmailsCustomer(String stateName) throws Exception {
         JsonNode state = MAPPER.readTree(Path.of("../infrastructure/step-function.json.example").toFile())
                 .path("States").path(stateName);
         Map<String, Object> input = resolveParameters(state.path("Parameters"), MAPPER.readTree(EXECUTION_STATE));
@@ -65,15 +65,15 @@ public class CompensationNotificationTest {
             new PaymentHandler(dynamoDb).handleRequest(input, context);
         }
 
-        assertCustomerEmailedOnce(outboxPayload());
+        assertEquals(stateName.equals("Refund Payment") ? 1 : 0, emailsSent(outboxPayload()));
     }
 
     @Test
-    void hotelCancelEmailsCustomer() throws Exception {
+    void hotelCancelSendsNoEmail() throws Exception {
         new HotelHandler(dynamoDb).handleRequest(Map.of("action", "CANCEL", "bookingId", "bk-rollback",
                 "hotelNumber", "HL-1", "userEmail", "customer@example.com"), context);
 
-        assertCustomerEmailedOnce(outboxPayload());
+        assertEquals(0, emailsSent(outboxPayload()));
     }
 
     @Test
@@ -95,7 +95,7 @@ public class CompensationNotificationTest {
         return captor.getValue().transactItems().get(1).put().item().get("payload").s();
     }
 
-    private void assertCustomerEmailedOnce(String payload) throws Exception {
+    private int emailsSent(String payload) throws Exception {
         SQSEvent.SQSMessage message = new SQSEvent.SQSMessage();
         message.setMessageId("msg-1");
         message.setBody(MAPPER.writeValueAsString(Map.of("Type", "Notification", "Message", payload)));
@@ -105,8 +105,9 @@ public class CompensationNotificationTest {
         new NotificationConsumerHandler(ses, "noreply@travelbooking.com").handleRequest(event, context);
 
         ArgumentCaptor<SendEmailRequest> email = ArgumentCaptor.forClass(SendEmailRequest.class);
-        verify(ses, times(1)).sendEmail(email.capture());
-        assertEquals(List.of("customer@example.com"), email.getValue().destination().toAddresses());
+        verify(ses, atLeast(0)).sendEmail(email.capture());
+        email.getAllValues().forEach(e -> assertEquals(List.of("customer@example.com"), e.destination().toAddresses()));
+        return email.getAllValues().size();
     }
 
     /** Resolves "key.$": "$.a.b" entries the way Step Functions does; a missing path fails like States.Runtime. */

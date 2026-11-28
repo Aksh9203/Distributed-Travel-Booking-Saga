@@ -60,7 +60,10 @@
         "userId.$": "$.userId",
         "userEmail.$": "$.userEmail",
         "destination.$": "$.destination",
-        "bookingId.$": "$.bookingId"
+        "bookingId.$": "$.bookingId",
+        "amount.$": "$.amount",
+        "transactionId.$": "$.paymentResult.transactionId",
+        "flightNumber.$": "$.flightResult.flightNumber"
       },
       "ResultPath": "$.hotelResult",
       "Next": "Booking Success",
@@ -145,7 +148,8 @@
         "userEmail.$": "$.userEmail",
         "bookingId.$": "$.bookingId",
         "transactionId.$": "$.paymentResult.transactionId",
-        "amount.$": "$.amount"
+        "amount.$": "$.amount",
+        "destination.$": "$.destination"
       },
       "ResultPath": "$.refundPaymentResult",
       "Retry": [

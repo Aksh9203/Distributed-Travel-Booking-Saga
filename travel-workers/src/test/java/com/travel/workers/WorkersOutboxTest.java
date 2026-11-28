@@ -169,6 +169,6 @@ public class WorkersOutboxTest {
         assertEquals(2, captured.transactItems().size());
         assertEquals("Travel_Hotels", captured.transactItems().get(0).put().tableName());
         assertEquals("TravelOutbox", captured.transactItems().get(1).put().tableName());
-        assertEquals("HOTEL_BOOKED", captured.transactItems().get(1).put().item().get("eventType").s());
+        assertEquals("BOOKING_CONFIRMED", captured.transactItems().get(1).put().item().get("eventType").s());
     }
 }
