@@ -19,6 +19,7 @@ import software.amazon.awssdk.services.ses.model.SendEmailResponse;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 
 /**
  * Asynchronous Notification Consumer Lambda that polls SQS messages,
@@ -30,6 +31,8 @@ public class NotificationConsumerHandler implements RequestHandler<SQSEvent, SQS
     private final SesClient sesClient;
     private final String fromEmail;
     private static final ObjectMapper OBJECT_MAPPER = new ObjectMapper();
+    // One email per booking: the summary written by the last forward step or by the last undo step.
+    private static final Set<String> CUSTOMER_EMAIL_EVENTS = Set.of("BOOKING_CONFIRMED", "PAYMENT_REFUNDED");
 
     public NotificationConsumerHandler() {
         String regionStr = System.getenv().getOrDefault("AWS_REGION", "us-east-1");
@@ -68,6 +71,13 @@ public class NotificationConsumerHandler implements RequestHandler<SQSEvent, SQS
                 }
                 String destination = getField(payloadNode, "destination");
                 String status = getField(payloadNode, "status");
+
+                if (eventType == null || !CUSTOMER_EMAIL_EVENTS.contains(eventType)) {
+                    if (context != null && context.getLogger() != null) {
+                        context.getLogger().log("Not emailing " + eventType + " for booking: " + bookingId);
+                    }
+                    continue;
+                }
 
                 if (userEmail == null || userEmail.trim().isEmpty()) {
                     if (context != null && context.getLogger() != null) {
@@ -134,6 +144,9 @@ public class NotificationConsumerHandler implements RequestHandler<SQSEvent, SQS
         }
         if (payloadNode.has("hotelNumber")) {
             htmlBody.append("<li><strong>Hotel Reference:</strong> ").append(escapeHtml(payloadNode.get("hotelNumber").asText())).append("</li>");
+        }
+        if (payloadNode.has("transactionId")) {
+            htmlBody.append("<li><strong>Transaction ID:</strong> ").append(escapeHtml(payloadNode.get("transactionId").asText())).append("</li>");
         }
         if (payloadNode.has("amount")) {
             htmlBody.append("<li><strong>Amount:</strong> $").append(escapeHtml(payloadNode.get("amount").asText())).append("</li>");

@@ -137,9 +137,9 @@ In Step Functions, open `TravelBookingSaga` and choose **Start execution**. Each
 
 | Test | Input change | Expected end | Expected emails |
 | :--- | :--- | :--- | :--- |
-| A. Success | `"destination": "Paris"` | `Booking Success` | 3: payment, flight, hotel |
-| B. Hotel full | `"destination": "Atlantis"` | `Saga Fail`, error `SagaRollbackComplete` | 4: payment, flight, flight cancelled, refund |
-| C. Flight fails | `"destination": "Mars"` | `Saga Fail`, error `SagaRollbackComplete` | 2: payment, refund |
+| A. Success | `"destination": "Paris"` | `Booking Success` | 1: `BOOKING_CONFIRMED`, with flight, hotel, and payment details |
+| B. Hotel full | `"destination": "Atlantis"` | `Saga Fail`, error `SagaRollbackComplete` | 1: `PAYMENT_REFUNDED` |
+| C. Flight fails | `"destination": "Mars"` | `Saga Fail`, error `SagaRollbackComplete` | 1: `PAYMENT_REFUNDED` |
 
 Start from this input for test A:
 

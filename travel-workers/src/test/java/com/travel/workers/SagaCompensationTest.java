@@ -2,11 +2,13 @@ package com.travel.workers;
 
 import com.amazonaws.services.lambda.runtime.Context;
 import com.amazonaws.services.lambda.runtime.LambdaLogger;
+import com.amazonaws.services.lambda.runtime.events.SQSEvent;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
 import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
 import software.amazon.awssdk.services.dynamodb.model.CancellationReason;
@@ -14,6 +16,9 @@ import software.amazon.awssdk.services.dynamodb.model.TransactionCanceledExcepti
 import software.amazon.awssdk.services.dynamodb.model.TransactWriteItem;
 import software.amazon.awssdk.services.dynamodb.model.TransactWriteItemsRequest;
 import software.amazon.awssdk.services.dynamodb.model.TransactWriteItemsResponse;
+import software.amazon.awssdk.services.ses.SesClient;
+import software.amazon.awssdk.services.ses.model.SendEmailRequest;
+import software.amazon.awssdk.services.ses.model.SendEmailResponse;
 
 import java.io.File;
 import java.util.*;
@@ -170,6 +175,30 @@ public class SagaCompensationTest {
                 .sorted().collect(Collectors.toList());
     }
 
+    /** Feeds every outbox event of a booking through the real consumer, as SNS would deliver it, and returns the emails sent. */
+    List<SendEmailRequest> emailsFor(String bookingId) throws Exception {
+        SesClient ses = mock(SesClient.class);
+        when(ses.sendEmail(any(SendEmailRequest.class))).thenReturn(SendEmailResponse.builder().messageId("m").build());
+        List<SQSEvent.SQSMessage> messages = new ArrayList<>();
+        for (Map<String, AttributeValue> e : db.getOrDefault(OutboxHelper.OUTBOX_TABLE_NAME, Map.of()).values()) {
+            if (!e.get("bookingId").s().equals(bookingId)) continue;
+            SQSEvent.SQSMessage m = new SQSEvent.SQSMessage();
+            m.setMessageId(e.get("eventId").s());
+            m.setBody(M.writeValueAsString(Map.of("Type", "Notification", "Message", e.get("payload").s())));
+            messages.add(m);
+        }
+        SQSEvent event = new SQSEvent();
+        event.setRecords(messages);
+        assertTrue(new NotificationConsumerHandler(ses, "noreply@example.com").handleRequest(event, ctx).getBatchItemFailures().isEmpty());
+        ArgumentCaptor<SendEmailRequest> sent = ArgumentCaptor.forClass(SendEmailRequest.class);
+        verify(ses, atLeast(0)).sendEmail(sent.capture());
+        return sent.getAllValues();
+    }
+
+    static String html(SendEmailRequest email) {
+        return email.message().body().html().data();
+    }
+
     /** States the execution ran work in or ended at; Choice states route only, so they are left out. */
     List<String> taskAndTerminalStates() {
         return path.stream().filter(n -> !asl.get("States").get(n).get("Type").asText().equals("Choice"))
@@ -204,6 +233,42 @@ public class SagaCompensationTest {
     void permanentRefundFailureEndsCompensationFailed() throws Exception {
         String r = run(input("b3", "Mars", 200), Map.of("Refund Payment", PERMANENT));
         assertEquals("FAILED(CompensationFailed)", r, outcome(r, "b3"));
+    }
+
+    @Test
+    void successSendsOneEmailWithPaymentFlightAndHotel() throws Exception {
+        String r = run(input("e1", "Paris", 250), Map.of());
+        String why = outcome(r, "e1");
+        List<SendEmailRequest> emails = emailsFor("e1");
+        assertEquals(1, emails.size(), why);
+        String body = html(emails.get(0));
+        Map<String, AttributeValue> payment = db.get("Travel_Payments").get("e1");
+        Map<String, AttributeValue> flight = db.get("Travel_Flights").get("e1");
+        Map<String, AttributeValue> hotel = db.get("Travel_Hotels").get("e1");
+        assertTrue(emails.get(0).message().subject().data().contains("BOOKING_CONFIRMED"), why);
+        for (String expected : List.of("Paris", "250", payment.get("transaction_id").s(),
+                flight.get("flight_number").s(), hotel.get("hotel_number").s())) {
+            assertTrue(body.contains(expected), "email body lacks " + expected + ": " + body);
+        }
+    }
+
+    @Test
+    void hotelFailureSendsOneRefundEmail() throws Exception {
+        String r = run(input("e2", "Atlantis", 250), Map.of());
+        List<SendEmailRequest> emails = emailsFor("e2");
+        assertEquals(1, emails.size(), outcome(r, "e2"));
+        assertTrue(emails.get(0).message().subject().data().contains("PAYMENT_REFUNDED"));
+        assertTrue(html(emails.get(0)).contains("Atlantis"));
+        assertTrue(html(emails.get(0)).contains("250"));
+    }
+
+    @Test
+    void flightFailureSendsOneRefundEmail() throws Exception {
+        String r = run(input("e3", "Mars", 250), Map.of());
+        List<SendEmailRequest> emails = emailsFor("e3");
+        assertEquals(1, emails.size(), outcome(r, "e3"));
+        assertTrue(emails.get(0).message().subject().data().contains("PAYMENT_REFUNDED"));
+        assertTrue(html(emails.get(0)).contains("Mars"));
     }
 
     @Test
