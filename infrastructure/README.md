@@ -49,6 +49,7 @@ Create a **Standard** topic named `TravelBookingAlerts`.
    - **Maximum receives:** 3.
 3. Open `TravelNotificationQueue` and choose **Subscribe to Amazon SNS topic**. Pick `TravelBookingAlerts` and save. The console also adds the queue policy that lets SNS deliver.
 4. Leave **raw message delivery** off on the subscription. The consumer expects the SNS envelope.
+5. Create a **Standard** queue named `TravelOutboxRelayFailures`. Set **Message retention period** to **14 days**. The relay's trigger sends a note here about each batch it gives up on. Step 7 explains what the note holds.
 
 ## 5. Verify the sender in SES
 
@@ -85,17 +86,24 @@ Give each function's execution role these permissions:
 | `TravelPaymentFunction` | `dynamodb:PutItem` and `dynamodb:UpdateItem` on `Travel_Payments` and `TravelOutbox` |
 | `TravelFlightFunction` | `dynamodb:PutItem` and `dynamodb:UpdateItem` on `Travel_Flights` and `TravelOutbox` |
 | `TravelHotelFunction` | `dynamodb:PutItem` and `dynamodb:UpdateItem` on `Travel_Hotels` and `TravelOutbox` |
-| `TravelOutboxRelayFunction` | The managed policy `AWSLambdaDynamoDBExecutionRole`, and `sns:Publish` on `TravelBookingAlerts` |
+| `TravelOutboxRelayFunction` | The managed policy `AWSLambdaDynamoDBExecutionRole`, `sns:Publish` on `TravelBookingAlerts`, and `sqs:SendMessage` on `TravelOutboxRelayFailures` |
 | `TravelNotificationConsumerFunction` | The managed policy `AWSLambdaSQSQueueExecutionRole`, and `ses:SendEmail` and `ses:SendRawEmail` |
 
 ## 7. Add the triggers
 
 Add the permissions in step 6 first. Otherwise the console rejects the trigger.
 
+Without the relay's trigger, nothing reads the `TravelOutbox` stream, so no email is ever sent. The saga still runs and writes its event records.
+
 1. On `TravelOutboxRelayFunction`, add a **DynamoDB** trigger on the `TravelOutbox` stream:
    - **Batch size:** 10.
-   - **Starting position:** Latest.
-   - **On-failure destination:** an SQS queue or SNS topic. Without one, Lambda drops a record after its retries run out.
+   - **Starting position:** Latest. Event records written before the trigger existed are never sent.
+   - **On-failure destination:** `TravelOutboxRelayFailures`. Without one, Lambda drops a batch after its retries run out.
+   - **Retry attempts:** 3.
+   - **Split batch on error:** on. Lambda halves a failing batch, so one bad record doesn't hold back the others.
+   - **Report batch item failures:** off. The relay doesn't report single failed records.
+
+   A note in `TravelOutboxRelayFailures` names the shard and sequence numbers of the failed batch. It does not contain the event. DynamoDB keeps stream records for 24 hours, so read the events from the stream within that time.
 2. On `TravelNotificationConsumerFunction`, add an **SQS** trigger on `TravelNotificationQueue`:
    - **Batch size:** 10.
    - **Report batch item failures:** on. With it, SQS delivers only the failed message again instead of the whole batch.
