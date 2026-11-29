@@ -11,11 +11,19 @@
         "userEmail.$": "$.userEmail",
         "bookingId.$": "$.bookingId",
         "destination.$": "$.destination",
-        "amount.$": "$.amount"
+        "amount.$": "$.amount",
+        "executionId.$": "$$.Execution.Id"
       },
       "ResultPath": "$.paymentResult",
       "Next": "Book Flight",
       "Catch": [
+        {
+          "ErrorEquals": [
+            "com.travel.workers.DuplicateBookingException"
+          ],
+          "Next": "Duplicate Booking",
+          "ResultPath": "$.errorInfo"
+        },
         {
           "ErrorEquals": [
             "States.ALL"
@@ -29,6 +37,11 @@
       "Type": "Fail",
       "Cause": "Payment Processing Failed",
       "Error": "PaymentError"
+    },
+    "Duplicate Booking": {
+      "Type": "Fail",
+      "Cause": "Another execution already used this bookingId. Nothing was charged, booked, or undone.",
+      "Error": "DuplicateBooking"
     },
     "Book Flight": {
       "Type": "Task",

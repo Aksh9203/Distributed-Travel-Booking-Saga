@@ -12,6 +12,7 @@ import org.mockito.ArgumentCaptor;
 import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
 import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
 import software.amazon.awssdk.services.dynamodb.model.CancellationReason;
+import software.amazon.awssdk.services.dynamodb.model.ReturnValuesOnConditionCheckFailure;
 import software.amazon.awssdk.services.dynamodb.model.TransactionCanceledException;
 import software.amazon.awssdk.services.dynamodb.model.TransactWriteItem;
 import software.amazon.awssdk.services.dynamodb.model.TransactWriteItemsRequest;
@@ -21,6 +22,7 @@ import software.amazon.awssdk.services.ses.model.SendEmailRequest;
 import software.amazon.awssdk.services.ses.model.SendEmailResponse;
 
 import java.io.File;
+import java.lang.reflect.InvocationTargetException;
 import java.util.*;
 import java.util.stream.Collectors;
 
@@ -42,6 +44,7 @@ public class SagaCompensationTest {
     Map<String, Object> handlers;
     Context ctx;
     List<String> path;
+    int executions;
 
     @BeforeEach
     void setUp() throws Exception {
@@ -51,11 +54,18 @@ public class SagaCompensationTest {
         DynamoDbClient ddb = mock(DynamoDbClient.class);
         when(ddb.transactWriteItems(any(TransactWriteItemsRequest.class))).thenAnswer(inv -> {
             TransactWriteItemsRequest r = inv.getArgument(0);
-            // the only condition the handlers use; a failed check cancels the whole transaction, as in DynamoDB
-            List<CancellationReason> reasons = r.transactItems().stream().map(t -> CancellationReason.builder()
-                    .code(t.update() != null && "attribute_exists(booking_id)".equals(t.update().conditionExpression())
-                            && !db.getOrDefault(t.update().tableName(), Map.of()).containsKey(t.update().key().get("booking_id").s())
-                            ? "ConditionalCheckFailed" : "None").build()).collect(Collectors.toList());
+            // the only conditions the handlers use; a failed check cancels the whole transaction, as in DynamoDB
+            List<CancellationReason> reasons = r.transactItems().stream().map(t -> {
+                if (t.update() != null && "attribute_exists(booking_id)".equals(t.update().conditionExpression())
+                        && !db.getOrDefault(t.update().tableName(), Map.of()).containsKey(t.update().key().get("booking_id").s()))
+                    return CancellationReason.builder().code("ConditionalCheckFailed").build();
+                if (t.put() != null && "attribute_not_exists(booking_id)".equals(t.put().conditionExpression())) {
+                    Map<String, AttributeValue> old = db.getOrDefault(t.put().tableName(), Map.of()).get(t.put().item().get("booking_id").s());
+                    if (old != null) return CancellationReason.builder().code("ConditionalCheckFailed")
+                            .item(t.put().returnValuesOnConditionCheckFailure() == ReturnValuesOnConditionCheckFailure.ALL_OLD ? old : null).build();
+                }
+                return CancellationReason.builder().code("None").build();
+            }).collect(Collectors.toList());
             if (reasons.stream().anyMatch(c -> !c.code().equals("None")))
                 throw TransactionCanceledException.builder().message("Transaction cancelled").cancellationReasons(reasons).build();
             for (TransactWriteItem t : r.transactItems()) {
@@ -82,7 +92,8 @@ public class SagaCompensationTest {
     /**
      * Minimal ASL interpreter for the subset this definition uses: Task (Parameters, ResultPath, Retry, Catch),
      * Choice (IsPresent), Fail, Succeed. failures[state] = how many attempts of that state throw before one succeeds.
-     * shortcut: Retry/Catch match on States.ALL only and backoff is not slept, extend if the ASL names specific errors.
+     * Catch matches States.ALL or the thrown exception's class name, as Lambda reports Java errors. $$.Execution.Id is a
+     * new id per run(). shortcut: Retry matches States.ALL only and backoff is not slept, extend if the ASL names errors there.
      * States in failAfterCommit run their handler (committing its writes) and then fail, like a timeout after commit.
      * A missing ".$" path throws out of run(): States.Runtime fails the execution and no Catch can handle it.
      * Returns "SUCCEEDED", "FAILED(<Error>)" for a Fail state, or "FAILED(States.TaskFailed)" for an uncaught error.
@@ -93,6 +104,7 @@ public class SagaCompensationTest {
 
     String run(Map<String, Object> input, Map<String, Integer> failures, Set<String> failAfterCommit) throws Exception {
         ObjectNode data = M.valueToTree(input);
+        String executionId = "arn:aws:states:us-east-1:000000000000:execution:TravelBookingSaga:run-" + (++executions);
         Map<String, Integer> remaining = new HashMap<>(failures);
         String cur = asl.get("StartAt").asText();
         while (true) {
@@ -108,7 +120,9 @@ public class SagaCompensationTest {
             Map<String, Object> params = new HashMap<>();
             for (Iterator<Map.Entry<String, JsonNode>> it = s.get("Parameters").fields(); it.hasNext(); ) {
                 Map.Entry<String, JsonNode> e = it.next();
-                if (e.getKey().endsWith(".$")) {
+                if (e.getKey().endsWith(".$") && e.getValue().asText().equals("$$.Execution.Id")) {
+                    params.put(e.getKey().substring(0, e.getKey().length() - 2), executionId);
+                } else if (e.getKey().endsWith(".$")) {
                     JsonNode v = at(data, e.getValue().asText());
                     if (v.isMissingNode()) throw new IllegalStateException("States.Runtime: " + e.getValue() + " in " + cur);
                     params.put(e.getKey().substring(0, e.getKey().length() - 2), M.treeToValue(v, Object.class));
@@ -126,20 +140,30 @@ public class SagaCompensationTest {
                     data.set(field(s.get("ResultPath")), M.valueToTree(out));
                     error = null;
                     break;
+                } catch (InvocationTargetException ex) {
+                    error = (Exception) ex.getCause();
                 } catch (Exception ex) {
                     error = ex;
                 }
             }
             if (error == null) {
                 cur = s.get("Next").asText();
-            } else if (s.has("Catch")) {
-                JsonNode c = s.get("Catch").get(0);
+            } else {
+                JsonNode c = matchingCatch(s, error);
+                if (c == null) return "FAILED(States.TaskFailed)";
                 data.put(field(c.get("ResultPath")), String.valueOf(error));
                 cur = c.get("Next").asText();
-            } else {
-                return "FAILED(States.TaskFailed)";
             }
         }
+    }
+
+    static JsonNode matchingCatch(JsonNode state, Exception error) {
+        for (JsonNode c : state.path("Catch")) {
+            for (JsonNode name : c.get("ErrorEquals")) {
+                if (name.asText().equals("States.ALL") || name.asText().equals(error.getClass().getName())) return c;
+            }
+        }
+        return null;
     }
 
     String choose(JsonNode s, JsonNode data) {
@@ -269,6 +293,56 @@ public class SagaCompensationTest {
         assertEquals(1, emails.size(), outcome(r, "e3"));
         assertTrue(emails.get(0).message().subject().data().contains("PAYMENT_REFUNDED"));
         assertTrue(html(emails.get(0)).contains("Mars"));
+    }
+
+    @Test
+    void reusedBookingIdStopsBeforeTouchingTheFirstBooking() throws Exception {
+        assertEquals("SUCCEEDED", run(input("d1", "Paris", 200), Map.of()));
+        Map<String, AttributeValue> firstPayment = new HashMap<>(db.get("Travel_Payments").get("d1"));
+        List<String> firstEvents = outboxEvents("d1");
+        path.clear();
+
+        String r = run(input("d1", "Atlantis", 300), Map.of()); // would roll back and refund if it got past payment
+        String why = outcome(r, "d1");
+        assertEquals("FAILED(DuplicateBooking)", r, why);
+        assertEquals(List.of("Process Payment", "Duplicate Booking"), taskAndTerminalStates(), why);
+        assertEquals(firstPayment, db.get("Travel_Payments").get("d1"), why);
+        assertEquals("CONFIRMED", status("Travel_Flights", "d1"), why);
+        assertEquals("CONFIRMED", status("Travel_Hotels", "d1"), why);
+        assertEquals(firstEvents, outboxEvents("d1"), why);
+    }
+
+    @Test
+    void bookingIdOfARolledBackBookingStaysTaken() throws Exception {
+        assertEquals("FAILED(SagaRollbackComplete)", run(input("d2", "Mars", 200), Map.of()));
+        path.clear();
+        String r = run(input("d2", "Paris", 200), Map.of());
+        String why = outcome(r, "d2");
+        assertEquals("FAILED(DuplicateBooking)", r, why);
+        assertEquals("REFUNDED", status("Travel_Payments", "d2"), why);
+    }
+
+    @Test
+    void declinedPaymentLeavesBookingIdFree() throws Exception {
+        assertEquals("FAILED(PaymentError)", run(input("d3", "Paris", 2000), Map.of()));
+        path.clear();
+        String r = run(input("d3", "Paris", 200), Map.of());
+        assertEquals("SUCCEEDED", r, outcome(r, "d3"));
+    }
+
+    @Test
+    void paymentStepRunTwiceInOneExecutionChargesOnce() {
+        PaymentHandler payment = (PaymentHandler) handlers.get("TravelPaymentFunction");
+        Map<String, Object> pay = input("d4", "Paris", 200);
+        pay.put("action", "PAY");
+        pay.put("executionId", "arn:aws:states:us-east-1:000000000000:execution:TravelBookingSaga:same");
+
+        PaymentResponse first = payment.handleRequest(pay, ctx);
+        PaymentResponse second = payment.handleRequest(pay, ctx);
+
+        assertEquals(first.transactionId, second.transactionId);
+        assertEquals(0, first.amount.compareTo(second.amount));
+        assertEquals(List.of("PAYMENT_COMPLETED"), outboxEvents("d4"));
     }
 
     @Test

@@ -141,13 +141,14 @@ To test the rule, change `CompensationFailed` to `PaymentError` and start a run 
 
 ## 10. Check the deployment
 
-In Step Functions, open `TravelBookingSaga` and choose **Start execution**. Each input needs all five fields, or the run fails with `States.Runtime` before any step runs. Use a recipient address that SES accepts, and a new `bookingId` for each run.
+In Step Functions, open `TravelBookingSaga` and choose **Start execution**. Each input needs all five fields, or the run fails with `States.Runtime` before any step runs. Use a recipient address that SES accepts, and a new `bookingId` for each run except test D.
 
 | Test | Input change | Expected end | Expected emails |
 | :--- | :--- | :--- | :--- |
 | A. Success | `"destination": "Paris"` | `Booking Success` | 1: `BOOKING_CONFIRMED`, with flight, hotel, and payment details |
 | B. Hotel full | `"destination": "Atlantis"` | `Saga Fail`, error `SagaRollbackComplete` | 1: `PAYMENT_REFUNDED` |
 | C. Flight fails | `"destination": "Mars"` | `Saga Fail`, error `SagaRollbackComplete` | 1: `PAYMENT_REFUNDED` |
+| D. Reused ID | Test A's input again, with the same `bookingId` | `Duplicate Booking`, error `DuplicateBooking` | 0. Test A's rows stay unchanged. |
 
 Start from this input for test A:
 

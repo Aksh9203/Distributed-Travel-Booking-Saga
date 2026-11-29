@@ -76,6 +76,14 @@ The state machine definition is in [`infrastructure/step-function.json.example`]
 
 The payment runs first so that a declined payment ends the run before any flight or hotel is booked. In that case the run ends at `Payment Fail` with the error `PaymentError`, and no table has a new row.
 
+### One booking per booking ID
+
+`Process Payment` claims the booking ID. It writes the payment row only if no row has that `bookingId` yet, using the DynamoDB condition `attribute_not_exists(booking_id)`. The row also stores the Step Functions execution ID.
+
+A later run with the same `bookingId` ends at `Duplicate Booking` with the error `DuplicateBooking`. It stops before it charges, books, or undoes anything, so the first booking stays as it was. If one execution runs `Process Payment` twice, the second call returns the first transaction and writes nothing.
+
+A declined payment writes no row, so its `bookingId` can be used again. A booking that was rolled back keeps its `bookingId`. travel-api starts runs without waiting for them, so its caller does not see `DuplicateBooking`. The error shows on the execution in Step Functions.
+
 ### Compensation
 
 Each booking step has a `Catch` that starts the undo steps for everything that ran before it, in reverse order:
@@ -153,6 +161,7 @@ These inputs make a step fail on purpose:
 | Input | What fails | How the run ends |
 | :--- | :--- | :--- |
 | `"amount"` above `1000` | `PaymentHandler` throws before it writes anything | `Payment Fail`, error `PaymentError`. No rows. |
+| A `bookingId` that an earlier run used | `PaymentHandler`'s conditional write fails | `Duplicate Booking`, error `DuplicateBooking`. No row changes. |
 | `"destination": "Mars"` | `FlightHandler` throws | `Undo Flight` does nothing, `Refund Payment` runs, and the run ends at `Saga Fail` with `SagaRollbackComplete` |
 | `"destination": "Atlantis"` | `HotelHandler` throws | `Undo Hotel` does nothing, `Undo Flight` and `Refund Payment` run, and the run ends at `Saga Fail` with `SagaRollbackComplete` |
 
@@ -160,7 +169,6 @@ An amount of exactly `1000` is accepted.
 
 ## Known limitations
 
-- **No idempotency.** A second booking with the same `bookingId` overwrites the first payment record. If that second booking then fails, the refund marks the first booking as refunded.
 - **The relay can lose events.** The SAM template's stream mapping retries a failed batch 3 times and has no `OnFailure` destination. After the retries run out, those records are dropped.
 - **A customer can get a confirmation and then a refund email.** If `Book Hotel` writes its records and its task then fails, for example on a timeout, the run rolls back after the `BOOKING_CONFIRMED` event is already written.
 - **The relay can send an event twice.** A retried batch publishes again the records that already went out, so a customer can get a duplicate email.
@@ -171,7 +179,7 @@ An amount of exactly `1000` is accepted.
   - It sets `AWS_REGION`, which Lambda reserves. Deployment is expected to fail. This comes from the AWS documentation and was not tried.
   - It creates no API Gateway, so `travel-api` has nothing to call.
 - **The template's DLQ alarm notifies no one.** `TravelNotificationDLQAlarm` has no `AlarmActions`.
-- **The tests mock AWS.** No test calls a real AWS service. `SagaCompensationTest` runs the real state machine definition against the real handlers, but it uses a small interpreter in the test code. That interpreter understands only `States.ALL` errors.
+- **The tests mock AWS.** No test calls a real AWS service. `SagaCompensationTest` runs the real state machine definition against the real handlers, but it uses a small interpreter in the test code. That interpreter matches `Catch` on `States.ALL` or an exception's class name, and `Retry` on `States.ALL` only.
 
 ## Repository layout
 
@@ -232,7 +240,7 @@ mvn -B verify
 
 CI runs the same two commands on every pull request and on every push to `main`. The worker tests check these things:
 
-- `SagaCompensationTest` runs the state machine definition against the real handlers and an in-memory DynamoDB mock. It covers the success path, each failure trigger, and undo steps that fail once or keep failing. It also feeds each booking's events through the consumer and checks that the success path and both rollbacks send exactly one email.
+- `SagaCompensationTest` runs the state machine definition against the real handlers and an in-memory DynamoDB mock. It covers the success path, each failure trigger, and undo steps that fail once or keep failing. It also feeds each booking's events through the consumer and checks that the success path and both rollbacks send exactly one email. It checks that a reused `bookingId` stops at `Duplicate Booking` without changing the first booking, and that a repeated `Process Payment` in one execution charges once.
 - `WorkersOutboxTest` checks that a payment, a refund, a flight booking, and a hotel booking each send one `TransactWriteItems` request with the business record and the event record. It also checks that `ttl` is 7 days after `createdAt`.
 - `OutboxRelayHandlerTest` checks that the relay publishes `INSERT` records with the three message attributes, and skips `MODIFY` records.
 - `NotificationConsumerHandlerTest` checks SNS envelope removal, HTML escaping, skipped messages with no email, events that are not emailed, and per-message failure reports.
