@@ -115,7 +115,10 @@ public class CompensationNotificationTest {
         ObjectNode resolved = MAPPER.createObjectNode();
         for (Iterator<Map.Entry<String, JsonNode>> it = parameters.fields(); it.hasNext(); ) {
             Map.Entry<String, JsonNode> field = it.next();
-            if (field.getKey().endsWith(".$")) {
+            if (field.getKey().endsWith(".$") && field.getValue().asText().equals("$$.Execution.Id")) {
+                resolved.put(field.getKey().substring(0, field.getKey().length() - 2),
+                        "arn:aws:states:us-east-1:000000000000:execution:TravelBookingSaga:test");
+            } else if (field.getKey().endsWith(".$")) {
                 String pointer = field.getValue().asText().substring(1).replace('.', '/');
                 JsonNode value = executionState.at(pointer);
                 assertFalse(value.isMissingNode(), "path not found in execution state: " + field.getValue().asText());
