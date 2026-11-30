@@ -408,7 +408,21 @@ public class SagaCompensationTest {
     }
 
     @Test
-    void amountOver1000Unchanged() throws Exception {
+    void missingOrNonNumericAmountIsADeclineNotACompensationFailure() throws Exception {
+        // travel-api sends "amount": null when the request has none
+        for (Object bad : java.util.Arrays.asList(null, "abc")) {
+            Map<String, Object> in = input("bad-" + bad, "Paris", 1);
+            in.put("amount", bad);
+            String r = run(in, Map.of());
+            String why = outcome(r, "bad-" + bad);
+            assertEquals("FAILED(PaymentError)", r, why);
+            assertEquals("<none>", status("Travel_Payments", "bad-" + bad), why);
+            assertEquals(0, emailsFor("bad-" + bad).size(), why);
+        }
+    }
+
+    @Test
+    void amountOver1000UndoesNothingAndFails() throws Exception {
         String r = run(input("b5", "Paris", 2000), Map.of());
         String why = outcome(r, "b5");
         assertEquals("FAILED(PaymentError)", r, why);
