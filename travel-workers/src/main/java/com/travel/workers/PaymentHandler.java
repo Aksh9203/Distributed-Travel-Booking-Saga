@@ -15,7 +15,6 @@ import software.amazon.awssdk.services.dynamodb.model.TransactionCanceledExcepti
 import software.amazon.awssdk.services.dynamodb.model.Update;
 
 import java.math.BigDecimal;
-import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.UUID;
@@ -78,6 +77,9 @@ public class PaymentHandler implements RequestHandler<Map<String, Object>, Payme
         if (amount.compareTo(BigDecimal.valueOf(1000)) > 0) {
             throw new RuntimeException("Amount must not exceed 1000");
         }
+        if (amount.signum() <= 0) {
+            throw new RuntimeException("Amount must be greater than 0");
+        }
 
         String transactionId = "TX-" + UUID.randomUUID().toString();
         context.getLogger().log("Payment processed successfully. Transaction ID: " + transactionId);
@@ -104,13 +106,23 @@ public class PaymentHandler implements RequestHandler<Map<String, Object>, Payme
     private PaymentResponse paymentRefunded(Map<String, Object> input, Context context) {
         String bookingId = (String) input.get("bookingId");
         String transactionId = (String) input.get("transactionId");
-        BigDecimal amount = new BigDecimal(input.getOrDefault("amount", 0).toString());
         String userEmail = (String) input.getOrDefault("userEmail", input.get("email"));
+        // the amount only goes in the email; a bad amount was already declined by PAY, so it must not fail the undo
+        BigDecimal amount = null;
+        try {
+            amount = new BigDecimal(String.valueOf(input.get("amount")));
+        } catch (NumberFormatException e) {
+            context.getLogger().log("Refund without a usable amount for Booking ID: " + bookingId);
+        }
 
         context.getLogger().log("Compensating Transaction: Refunding Payment for Booking ID: " + bookingId);
+        if (bookingId == null) {
+            return new PaymentResponse(null, "SUCCESS", "Nothing to refund", null, null);
+        }
 
         try {
-            updateStatusToRefundedAndOutbox(bookingId, transactionId, amount, userEmail, (String) input.get("destination"));
+            updateStatusToRefundedAndOutbox(bookingId, transactionId, amount, userEmail, (String) input.get("destination"),
+                    (String) input.get("executionId"));
         } catch (TransactionCanceledException e) {
             // the update is item 0, conditioned on a processed payment: a retry after this refund committed finds it refunded
             if (!e.hasCancellationReasons() || !"ConditionalCheckFailed".equals(e.cancellationReasons().get(0).code())) throw e;
@@ -165,24 +177,34 @@ public class PaymentHandler implements RequestHandler<Map<String, Object>, Payme
     }
 
     private void updateStatusToRefundedAndOutbox(String bookingId, String transactionId, BigDecimal amount, String userEmail,
-                                                 String destination) {
+                                                 String destination, String executionId) {
         Map<String, AttributeValue> key = new HashMap<>();
         key.put("booking_id", AttributeValue.builder().s(bookingId).build());
+
+        String condition = "#s = :processed";
+        Map<String, String> names = new HashMap<>(Map.of("#s", "status"));
+        Map<String, AttributeValue> values = new HashMap<>(Map.of(":newStatus", AttributeValue.builder().s("REFUNDED").build(),
+                ":processed", AttributeValue.builder().s("PAYMENT PROCESSED").build()));
+        if (executionId != null) {
+            // only the execution that wrote the payment may refund it, never a run that reused its bookingId
+            condition += " AND #e = :me";
+            names.put("#e", "execution_id");
+            values.put(":me", AttributeValue.builder().s(executionId).build());
+        }
 
         Update paymentUpdate = Update.builder()
                 .tableName(tableName)
                 .key(key)
                 .updateExpression("SET #s = :newStatus")
-                .conditionExpression("#s = :processed")
-                .expressionAttributeNames(Collections.singletonMap("#s", "status"))
-                .expressionAttributeValues(Map.of(":newStatus", AttributeValue.builder().s("REFUNDED").build(),
-                        ":processed", AttributeValue.builder().s("PAYMENT PROCESSED").build()))
+                .conditionExpression(condition)
+                .expressionAttributeNames(names)
+                .expressionAttributeValues(values)
                 .build();
 
         Map<String, Object> outboxPayload = new HashMap<>();
         outboxPayload.put("bookingId", bookingId);
-        outboxPayload.put("transactionId", transactionId);
-        outboxPayload.put("amount", amount);
+        if (transactionId != null) outboxPayload.put("transactionId", transactionId);
+        if (amount != null) outboxPayload.put("amount", amount);
         if (userEmail != null) outboxPayload.put("userEmail", userEmail);
         if (destination != null) outboxPayload.put("destination", destination);
         outboxPayload.put("status", "REFUNDED");

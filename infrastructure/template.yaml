@@ -5,6 +5,8 @@ Description: >
   Implements Payment-First Saga Pattern with Transactional Outbox,
   DynamoDB Streams to SNS Relay, SQS with Dead Letter Queue (DLQ),
   and SES Asynchronous Email Notifications.
+  This template has never been deployed. Known problems are listed
+  in infrastructure/README.md.
 
 Parameters:
   Environment:
@@ -13,7 +15,7 @@ Parameters:
     Description: Deployment stage environment (dev, staging, prod)
   SenderEmail:
     Type: String
-    Default: xyz@gmail.com
+    Default: bookings@example.com
     Description: Verified AWS SES email identity for sending booking confirmations
 
 Globals:

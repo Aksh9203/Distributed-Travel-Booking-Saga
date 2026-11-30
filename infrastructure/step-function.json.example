@@ -16,6 +16,21 @@
       },
       "ResultPath": "$.paymentResult",
       "Next": "Book Flight",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Lambda.ClientExecutionTimeoutException",
+            "Lambda.ServiceException",
+            "Lambda.AWSLambdaException",
+            "Lambda.SdkClientException",
+            "Lambda.TooManyRequestsException",
+            "Sandbox.Timedout"
+          ],
+          "IntervalSeconds": 1,
+          "BackoffRate": 2,
+          "MaxAttempts": 3
+        }
+      ],
       "Catch": [
         {
           "ErrorEquals": [
@@ -28,10 +43,43 @@
           "ErrorEquals": [
             "States.ALL"
           ],
-          "Next": "Payment Fail",
+          "Next": "Undo Payment",
           "ResultPath": "$.errorInfo"
         }
       ]
+    },
+    "Undo Payment": {
+      "Type": "Task",
+      "Resource": "arn:aws:lambda:us-east-1:<AWS_ACCOUNT_ID>:function:TravelPaymentFunction",
+      "Parameters": {
+        "action": "REFUND",
+        "userEmail.$": "$.userEmail",
+        "bookingId.$": "$.bookingId",
+        "amount.$": "$.amount",
+        "destination.$": "$.destination",
+        "executionId.$": "$$.Execution.Id"
+      },
+      "ResultPath": "$.undoPaymentResult",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "IntervalSeconds": 1,
+          "BackoffRate": 2,
+          "MaxAttempts": 6
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "Compensation Failed",
+          "ResultPath": "$.compensationError"
+        }
+      ],
+      "Next": "Payment Fail"
     },
     "Payment Fail": {
       "Type": "Fail",
@@ -162,7 +210,8 @@
         "bookingId.$": "$.bookingId",
         "transactionId.$": "$.paymentResult.transactionId",
         "amount.$": "$.amount",
-        "destination.$": "$.destination"
+        "destination.$": "$.destination",
+        "executionId.$": "$$.Execution.Id"
       },
       "ResultPath": "$.refundPaymentResult",
       "Retry": [
