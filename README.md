@@ -7,13 +7,13 @@
 [![DynamoDB](https://img.shields.io/badge/Amazon-DynamoDB-4053D6?logo=amazondynamodb)](https://aws.amazon.com/dynamodb/)
 [![License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-A travel booking that runs as three AWS Lambda functions: one takes the payment, one books the flight, and one books the hotel. AWS Step Functions calls them in that order. When a later step fails, the state machine undoes the steps that already finished.
+Three AWS Lambda functions run a travel booking: one takes the payment, one books the flight, and one books the hotel. AWS Step Functions calls them in that order. When a later step fails, the state machine undoes the steps that already finished.
 
-Each step writes its business record and an event record in one DynamoDB transaction. A separate pipeline reads the event records and emails the customer through SNS, SQS, and SES.
+Each step writes its business record and an event record in one DynamoDB transaction. A separate pipeline of two more Lambda functions reads the event records and emails the customer through SNS, SQS, and SES.
 
 The payment, flight, and hotel services are simulations. No card is charged and no supplier is called. Fixed inputs make a step fail, so you can watch a rollback. See [Failure triggers](#failure-triggers).
 
-The live deployment in `us-east-1` was created by hand in the AWS console. The AWS SAM template in `infrastructure/template.yaml` has never been deployed. See [Known limitations](#known-limitations).
+The live deployment in `us-east-1` was created by hand in the AWS console. The AWS Serverless Application Model (SAM) template in `infrastructure/template.yaml` has never been deployed. See [Known limitations](#known-limitations).
 
 ## Contents
 
@@ -34,10 +34,10 @@ The live deployment in `us-east-1` was created by hand in the AWS console. The A
 One booking touches three services, and each service owns its own table: `Travel_Payments`, `Travel_Flights`, and `Travel_Hotels`. No single database transaction covers all three. This design has to handle three problems:
 
 1. **Partial bookings.** The payment can succeed and the hotel can then fail. Something has to refund the payment and cancel the flight.
-2. **Dual writes.** A service that saves a record and then publishes an event can crash between the two calls. The record then exists, but no one hears about it.
+2. **Dual writes.** A dual write saves a record and then publishes an event in two separate calls. The service can crash between the two calls. The record then exists, but no one hears about it.
 3. **Reservations for unpaid bookings.** If the flight and hotel are booked before the payment, a declined card leaves reservations that someone has to cancel.
 
-The design answers the first problem with a saga, the second with a transactional outbox, and the third by taking the payment first.
+The design answers the first problem with a saga, the second with a transactional outbox, and the third by taking the payment first. A saga is a series of steps, each with its own local write. When a step fails, the saga runs undo steps that reverse the earlier writes. A transactional outbox writes the event to an outbox table in the same transaction as the record, and a separate process publishes the event later.
 
 ## Architecture
 
@@ -82,9 +82,9 @@ A payment can commit and its Lambda call can then fail, for example on a timeout
 
 `Process Payment` claims the booking ID. It writes the payment row only if no row has that `bookingId` yet, using the DynamoDB condition `attribute_not_exists(booking_id)`. The row also stores the Step Functions execution ID. A refund changes the row only if the row has the refunding execution's ID.
 
-A later run with the same `bookingId` ends at `Duplicate Booking` with the error `DuplicateBooking`. It stops before it charges, books, or undoes anything, so the first booking stays as it was. If one execution runs `Process Payment` twice, the second call returns the first transaction and writes nothing.
+A later run with the same `bookingId` and a valid amount (above 0 and at most 1000) ends at `Duplicate Booking` with the error `DuplicateBooking`. It stops before it charges, books, or undoes anything, so the first booking stays as it was. If one execution runs `Process Payment` twice, the second call returns the first transaction and writes nothing.
 
-A declined payment writes no row, so its `bookingId` can be used again. A booking that was rolled back keeps its `bookingId`. travel-api starts runs without waiting for them, so its caller does not see `DuplicateBooking`. The error shows on the execution in Step Functions.
+A declined payment writes no row, so its `bookingId` can be used again. A booking that was rolled back keeps its `bookingId`. In the live deployment, the hand-built API Gateway starts each run with `StartExecution` and does not wait for the run to end. A `travel-api` caller therefore does not see `DuplicateBooking`. The error shows on the execution in Step Functions.
 
 ### Compensation
 
@@ -100,7 +100,7 @@ The undo steps also cover the step that failed. A Lambda function can commit its
 Each undo step retries up to 6 times on any error. The waits start at 1 second and double each time. If `Undo Hotel` or `Undo Flight` still fails, `Refund Payment` runs anyway, so the customer gets the money back. The run then ends in one of two ways:
 
 - **`SagaRollbackComplete`.** Every undo step succeeded. The records are consistent.
-- **`CompensationFailed`.** At least one undo step failed after all its retries. A person has to repair the records. The live deployment emails an operations address for these runs through an EventBridge rule.
+- **`CompensationFailed`.** At least one undo step failed after all its retries. A person has to repair the records. The live deployment emails an operations address for these runs through an EventBridge rule. The rule was tested by hand on the live deployment, by changing its pattern to match `PaymentError` as [step 9 of the deployment guide](infrastructure/README.md#9-get-an-email-when-a-rollback-fails) describes.
 
 ```mermaid
 sequenceDiagram
@@ -152,7 +152,7 @@ The consumer emails only two event types, so each booking sends one email:
 
 The other events (`PAYMENT_COMPLETED`, `FLIGHT_BOOKED`, `FLIGHT_CANCELLED`, `HOTEL_CANCELLED`) still go to SNS, and the consumer does not email them. A declined payment sends no email.
 
-A message with no `userEmail` is skipped. When one send fails, the consumer reports only that message as failed (`ReportBatchItemFailures`). SQS then delivers only that message again. After 3 failed deliveries, SQS moves the message to `TravelNotificationDLQ`.
+A message with no `userEmail` is skipped. When one send fails, the consumer reports only that message as failed (`ReportBatchItemFailures`). SQS then delivers only that message again. After 3 failed deliveries, SQS moves the message to `TravelNotificationDLQ`, the dead-letter queue (DLQ).
 
 Moving messages from the DLQ back to the main queue is a manual step. See [Redrive the DLQ](infrastructure/README.md#redrive-the-dlq).
 
@@ -174,6 +174,7 @@ An amount of exactly `1000` is accepted.
 - **The relay can lose events.** The SAM template's stream mapping retries a failed batch 3 times and has no `OnFailure` destination. After the retries run out, those records are dropped.
 - **A customer can get a confirmation and then a refund email.** If `Book Hotel` writes its records and its task then fails, for example on a timeout, the run rolls back after the `BOOKING_CONFIRMED` event is already written.
 - **The relay can send an event twice.** A retried batch publishes again the records that already went out, so a customer can get a duplicate email.
+- **Two runs with the same `bookingId` at the same moment can end at `Payment Fail`, not `Duplicate Booking`.** DynamoDB can cancel one of the two payment writes with a transaction conflict instead of a failed condition. That run refunds nothing, because its refund is limited to its own execution ID, and nothing is charged twice.
 - **Missing input fields fail the run before any step.** If the input has no `destination`, for example, Step Functions raises `States.Runtime`. A `Catch` cannot handle that error. The run fails at `Process Payment` without calling the Lambda function, so nothing is written.
 - **The SAM template is unverified.** It has never been deployed. Four problems are known:
   - It points at `step-function.json`, which is gitignored, so the file is missing.
@@ -185,7 +186,7 @@ An amount of exactly `1000` is accepted.
 
 ## Repository layout
 
-The tree below matches `git ls-files` with the IDE files left out.
+The tree below matches `git ls-files`, with the IDE files, the dotfiles, and `travel-api/.mvn/` left out.
 
 ```
 .
@@ -213,6 +214,7 @@ The tree below matches `git ls-files` with the IDE files left out.
     └── src/
         ├── main/java/com/travel/workers/
         │   ├── PaymentHandler.java
+        │   ├── DuplicateBookingException.java  # Error for a reused booking ID
         │   ├── FlightHandler.java
         │   ├── HotelHandler.java
         │   ├── OutboxHelper.java
@@ -252,6 +254,8 @@ CI runs the same two commands on every pull request and on every push to `main`.
 
 `travel-api` accepts `POST /api/book` and forwards the JSON body to the API Gateway URL in `aws.api.url`. It sends `aws.api.key` in the `x-api-key` header.
 
+The deployment guide does not set up the API Gateway that `travel-api` calls. In the live deployment, that API Gateway was set up by hand, and its settings are not in this repository. For a test you can reproduce, start runs in the Step Functions console as [step 10 of the deployment guide](infrastructure/README.md#10-check-the-deployment) describes.
+
 1. Copy `travel-api/src/main/resources/application.properties.example` to `application.properties` in the same directory. Git ignores that file.
 2. Set the environment variables `AWS_API_URL` and `AWS_API_KEY`, or write the values into `application.properties`.
 3. Start the app from the `travel-api` directory:
@@ -268,7 +272,7 @@ CI runs the same two commands on every pull request and on every push to `main`.
 
 ## Deploy
 
-[`infrastructure/README.md`](infrastructure/README.md) has the steps for deploying by hand in the AWS console, checking the deployment, and moving messages out of the DLQ.
+[`infrastructure/README.md`](infrastructure/README.md) has the steps for deploying the saga and the email pipeline by hand in the AWS console, checking the deployment, and moving messages out of the DLQ.
 
 ## License
 

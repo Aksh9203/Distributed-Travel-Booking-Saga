@@ -102,7 +102,7 @@ public class CompensationNotificationTest {
         SQSEvent event = new SQSEvent();
         event.setRecords(List.of(message));
 
-        new NotificationConsumerHandler(ses, "noreply@travelbooking.com").handleRequest(event, context);
+        new NotificationConsumerHandler(ses, "noreply@example.com").handleRequest(event, context);
 
         ArgumentCaptor<SendEmailRequest> email = ArgumentCaptor.forClass(SendEmailRequest.class);
         verify(ses, atLeast(0)).sendEmail(email.capture());
