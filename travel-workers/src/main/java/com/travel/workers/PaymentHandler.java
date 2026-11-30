@@ -103,10 +103,19 @@ public class PaymentHandler implements RequestHandler<Map<String, Object>, Payme
     private PaymentResponse paymentRefunded(Map<String, Object> input, Context context) {
         String bookingId = (String) input.get("bookingId");
         String transactionId = (String) input.get("transactionId");
-        BigDecimal amount = new BigDecimal(input.getOrDefault("amount", 0).toString());
         String userEmail = (String) input.getOrDefault("userEmail", input.get("email"));
+        // the amount only goes in the email; a bad amount was already declined by PAY, so it must not fail the undo
+        BigDecimal amount = null;
+        try {
+            amount = new BigDecimal(String.valueOf(input.get("amount")));
+        } catch (NumberFormatException e) {
+            context.getLogger().log("Refund without a usable amount for Booking ID: " + bookingId);
+        }
 
         context.getLogger().log("Compensating Transaction: Refunding Payment for Booking ID: " + bookingId);
+        if (bookingId == null) {
+            return new PaymentResponse(null, "SUCCESS", "Nothing to refund", null, null);
+        }
 
         try {
             updateStatusToRefundedAndOutbox(bookingId, transactionId, amount, userEmail, (String) input.get("destination"),
@@ -192,7 +201,7 @@ public class PaymentHandler implements RequestHandler<Map<String, Object>, Payme
         Map<String, Object> outboxPayload = new HashMap<>();
         outboxPayload.put("bookingId", bookingId);
         if (transactionId != null) outboxPayload.put("transactionId", transactionId);
-        outboxPayload.put("amount", amount);
+        if (amount != null) outboxPayload.put("amount", amount);
         if (userEmail != null) outboxPayload.put("userEmail", userEmail);
         if (destination != null) outboxPayload.put("destination", destination);
         outboxPayload.put("status", "REFUNDED");
