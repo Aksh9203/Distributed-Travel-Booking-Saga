@@ -79,6 +79,22 @@ class PaymentAmountTest {
     }
 
     @Test
+    void payDeclinesZeroAmount() {
+        RuntimeException e = assertThrows(RuntimeException.class,
+                () -> run("{\"bookingId\":\"bk-1\",\"userId\":\"u1\",\"amount\":0}"));
+        assertEquals("Amount must be greater than 0", e.getMessage());
+        verifyNoInteractions(dynamoDb);
+    }
+
+    @Test
+    void payDeclinesNegativeAmount() {
+        RuntimeException e = assertThrows(RuntimeException.class,
+                () -> run("{\"bookingId\":\"bk-1\",\"userId\":\"u1\",\"amount\":-500}"));
+        assertEquals("Amount must be greater than 0", e.getMessage());
+        verifyNoInteractions(dynamoDb);
+    }
+
+    @Test
     void refundKeepsDecimalAmount() throws Exception {
         PaymentResponse response = run("{\"action\":\"REFUND\",\"bookingId\":\"bk-1\",\"transactionId\":\"TX-1\",\"amount\":100.5}");
 

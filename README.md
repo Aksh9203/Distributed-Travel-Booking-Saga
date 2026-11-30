@@ -162,7 +162,7 @@ These inputs make a step fail on purpose:
 
 | Input | What fails | How the run ends |
 | :--- | :--- | :--- |
-| `"amount"` above `1000` | `PaymentHandler` throws before it writes anything | `Undo Payment` does nothing, and the run ends at `Payment Fail` with `PaymentError`. No rows. |
+| `"amount"` above `1000`, or `0` or less | `PaymentHandler` throws before it writes anything | `Undo Payment` does nothing, and the run ends at `Payment Fail` with `PaymentError`. No rows. |
 | A `bookingId` that an earlier run used | `PaymentHandler`'s conditional write fails | `Duplicate Booking`, error `DuplicateBooking`. No row changes. |
 | `"destination": "Mars"` | `FlightHandler` throws | `Undo Flight` does nothing, `Refund Payment` runs, and the run ends at `Saga Fail` with `SagaRollbackComplete` |
 | `"destination": "Atlantis"` | `HotelHandler` throws | `Undo Hotel` does nothing, `Undo Flight` and `Refund Payment` run, and the run ends at `Saga Fail` with `SagaRollbackComplete` |
