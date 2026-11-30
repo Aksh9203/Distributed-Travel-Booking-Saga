@@ -6,9 +6,12 @@ import software.amazon.awssdk.http.urlconnection.UrlConnectionHttpClient;
 import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
 import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
+import software.amazon.awssdk.services.dynamodb.model.CancellationReason;
 import software.amazon.awssdk.services.dynamodb.model.Put;
+import software.amazon.awssdk.services.dynamodb.model.ReturnValuesOnConditionCheckFailure;
 import software.amazon.awssdk.services.dynamodb.model.TransactWriteItem;
 import software.amazon.awssdk.services.dynamodb.model.TransactWriteItemsRequest;
+import software.amazon.awssdk.services.dynamodb.model.TransactionCanceledException;
 import software.amazon.awssdk.services.dynamodb.model.Update;
 
 import java.math.BigDecimal;
@@ -79,7 +82,22 @@ public class PaymentHandler implements RequestHandler<Map<String, Object>, Payme
         String transactionId = "TX-" + UUID.randomUUID().toString();
         context.getLogger().log("Payment processed successfully. Transaction ID: " + transactionId);
 
-        savePaymentAndOutbox(bookingId, userId, userEmail, transactionId, amount, "PAYMENT PROCESSED");
+        String executionId = (String) input.get("executionId");
+        try {
+            savePaymentAndOutbox(bookingId, userId, userEmail, transactionId, amount, "PAYMENT PROCESSED", executionId);
+        } catch (TransactionCanceledException e) {
+            // the payment row is the booking's claim on its ID; item 0 is that row, conditioned on not existing yet
+            CancellationReason claim = e.hasCancellationReasons() ? e.cancellationReasons().get(0) : null;
+            if (claim == null || !"ConditionalCheckFailed".equals(claim.code())) throw e;
+            Map<String, AttributeValue> existing = claim.item();
+            if (executionId != null && existing != null && existing.containsKey("execution_id")
+                    && executionId.equals(existing.get("execution_id").s())) {
+                context.getLogger().log("Payment already recorded by this execution for bookingId: " + bookingId);
+                return new PaymentResponse(bookingId, "SUCCESS", "PAYMENT PROCESSED",
+                        existing.get("transaction_id").s(), new BigDecimal(existing.get("amount").n()));
+            }
+            throw new DuplicateBookingException(bookingId);
+        }
         return new PaymentResponse(bookingId, "SUCCESS", "PAYMENT PROCESSED", transactionId, amount);
     }
 
@@ -95,7 +113,8 @@ public class PaymentHandler implements RequestHandler<Map<String, Object>, Payme
         return new PaymentResponse(bookingId, "SUCCESS", "PAYMENT REFUNDED", transactionId, amount);
     }
 
-    private void savePaymentAndOutbox(String bookingId, String userId, String userEmail, String txId, BigDecimal amt, String status) {
+    private void savePaymentAndOutbox(String bookingId, String userId, String userEmail, String txId, BigDecimal amt, String status,
+                                      String executionId) {
         Map<String, AttributeValue> paymentItem = new HashMap<>();
         paymentItem.put("booking_id", AttributeValue.builder().s(bookingId).build());
 
@@ -104,10 +123,13 @@ public class PaymentHandler implements RequestHandler<Map<String, Object>, Payme
         if (txId != null) paymentItem.put("transaction_id", AttributeValue.builder().s(txId).build());
         paymentItem.put("amount", AttributeValue.builder().n(String.valueOf(amt)).build());
         paymentItem.put("status", AttributeValue.builder().s(status).build());
+        if (executionId != null) paymentItem.put("execution_id", AttributeValue.builder().s(executionId).build());
 
         Put paymentPut = Put.builder()
                 .tableName(tableName)
                 .item(paymentItem)
+                .conditionExpression("attribute_not_exists(booking_id)")
+                .returnValuesOnConditionCheckFailure(ReturnValuesOnConditionCheckFailure.ALL_OLD)
                 .build();
 
         Map<String, Object> outboxPayload = new HashMap<>();
