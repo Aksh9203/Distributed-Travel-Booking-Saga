@@ -112,10 +112,10 @@ Without the relay's trigger, nothing reads the `TravelOutbox` stream, so no emai
 
 1. In Step Functions, create a **Standard** state machine named `TravelBookingSaga`.
 2. Copy all of `step-function.json.example` into the code editor.
-3. Replace the 6 copies of `<AWS_ACCOUNT_ID>` with your account ID.
+3. Replace the 7 copies of `<AWS_ACCOUNT_ID>` with your account ID.
 4. Give the state machine's role `lambda:InvokeFunction` on `TravelPaymentFunction`, `TravelFlightFunction`, and `TravelHotelFunction`.
 
-Deploy the jar from step 1 before you save a new state machine definition. The definition calls the hotel and flight functions with `CANCEL`, and an older jar handles `CANCEL` differently.
+Deploy the jar from step 1 before you save a new state machine definition. The definition calls the hotel and flight functions with `CANCEL`, and an older jar handles `CANCEL` differently. It also calls `REFUND` after a failed payment, and an older jar can then refund a booking that another execution paid for.
 
 ## 9. Get an email when a rollback fails
 

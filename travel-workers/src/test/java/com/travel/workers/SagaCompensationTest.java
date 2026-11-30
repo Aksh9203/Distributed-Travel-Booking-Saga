@@ -45,6 +45,7 @@ public class SagaCompensationTest {
     Context ctx;
     List<String> path;
     int executions;
+    Set<String> paymentConflicts = new HashSet<>(); // bookingIds whose PAY transaction DynamoDB cancels with TransactionConflict
 
     @BeforeEach
     void setUp() throws Exception {
@@ -54,6 +55,12 @@ public class SagaCompensationTest {
         DynamoDbClient ddb = mock(DynamoDbClient.class);
         when(ddb.transactWriteItems(any(TransactWriteItemsRequest.class))).thenAnswer(inv -> {
             TransactWriteItemsRequest r = inv.getArgument(0);
+            // as when another transaction holds the row: DynamoDB cancels with TransactionConflict and writes nothing
+            if (r.transactItems().stream().anyMatch(t -> t.put() != null && "Travel_Payments".equals(t.put().tableName())
+                    && paymentConflicts.contains(t.put().item().get("booking_id").s())))
+                throw TransactionCanceledException.builder().message("Transaction cancelled").cancellationReasons(
+                        CancellationReason.builder().code("TransactionConflict").build(),
+                        CancellationReason.builder().code("None").build()).build();
             // the only conditions the handlers use; a failed check cancels the whole transaction, as in DynamoDB
             List<CancellationReason> reasons = r.transactItems().stream().map(t -> {
                 if (t.update() != null && t.update().conditionExpression() != null
@@ -106,24 +113,47 @@ public class SagaCompensationTest {
         return true;
     }
 
+    /** A Lambda invocation error, reported to Step Functions under its error name rather than a Java class name. */
+    static class LambdaError extends RuntimeException {
+        final String name;
+        LambdaError(String name, String message) { super(message); this.name = name; }
+    }
+
+    static String errorName(Exception error) {
+        return error instanceof LambdaError e ? e.name : error.getClass().getName();
+    }
+
+    static boolean matches(JsonNode errorEquals, Exception error) {
+        for (JsonNode name : errorEquals) {
+            if (name.asText().equals("States.ALL") || name.asText().equals(errorName(error))) return true;
+        }
+        return false;
+    }
+
     /**
      * Minimal ASL interpreter for the subset this definition uses: Task (Parameters, ResultPath, Retry, Catch),
-     * Choice (IsPresent), Fail, Succeed. failures[state] = how many attempts of that state throw before one succeeds.
-     * Catch matches States.ALL or the thrown exception's class name, as Lambda reports Java errors. $$.Execution.Id is a
-     * new id per run(). shortcut: Retry matches States.ALL only and backoff is not slept, extend if the ASL names errors there.
-     * States in failAfterCommit run their handler (committing its writes) and then fail on the first attempt, like a timeout
-     * after commit; any Retry attempts then run normally.
+     * Choice (IsPresent), Fail, Succeed. failures[state] = how many attempts of that state throw Lambda.ServiceException
+     * before the handler runs. Retry and Catch match States.ALL or the error name: a Java exception's class name, as Lambda
+     * reports it, or a LambdaError's name. The first matching retrier retries up to its MaxAttempts (default 3), then Catch
+     * runs. $$.Execution.Id is a new id per run(). shortcut: backoff is not slept, fine while no test measures time.
+     * failAfterCommit[state] = how many attempts of that state run their handler (committing its writes) and then fail
+     * with Sandbox.Timedout, like a function timeout after commit; failAfterCommit as a Set fails the first attempt only.
      * A missing ".$" path throws out of run(): States.Runtime fails the execution and no Catch can handle it.
      * Returns "SUCCEEDED", "FAILED(<Error>)" for a Fail state, or "FAILED(States.TaskFailed)" for an uncaught error.
      */
     String run(Map<String, Object> input, Map<String, Integer> failures) throws Exception {
-        return run(input, failures, Set.of());
+        return run(input, failures, Map.of());
     }
 
     String run(Map<String, Object> input, Map<String, Integer> failures, Set<String> failAfterCommit) throws Exception {
+        return run(input, failures, failAfterCommit.stream().collect(Collectors.toMap(s -> s, s -> 1)));
+    }
+
+    String run(Map<String, Object> input, Map<String, Integer> failures, Map<String, Integer> failAfterCommit) throws Exception {
         ObjectNode data = M.valueToTree(input);
         String executionId = "arn:aws:states:us-east-1:000000000000:execution:TravelBookingSaga:run-" + (++executions);
         Map<String, Integer> remaining = new HashMap<>(failures);
+        Map<String, Integer> remainingAfterCommit = new HashMap<>(failAfterCommit);
         String cur = asl.get("StartAt").asText();
         while (true) {
             path.add(cur);
@@ -147,14 +177,15 @@ public class SagaCompensationTest {
                 } else params.put(e.getKey(), e.getValue().asText());
             }
             Object handler = handlers.get(s.get("Resource").asText().replaceAll(".*:function:", ""));
-            int maxRetries = s.has("Retry") ? s.get("Retry").get(0).get("MaxAttempts").asInt(3) : 0;
-            Exception error = null;
-            for (int attempt = 0; attempt <= maxRetries; attempt++) {
+            int[] retriesUsed = new int[s.path("Retry").size()];
+            Exception error;
+            while (true) {
                 try {
                     if (remaining.merge(cur, -1, Integer::sum) >= 0)
-                        throw new RuntimeException("injected transient error in " + cur);
+                        throw new LambdaError("Lambda.ServiceException", "injected transient error in " + cur);
                     Object out = handler.getClass().getMethod("handleRequest", Map.class, Context.class).invoke(handler, params, ctx);
-                    if (failAfterCommit.contains(cur) && attempt == 0) throw new RuntimeException("injected failure after commit in " + cur);
+                    if (remainingAfterCommit.merge(cur, -1, Integer::sum) >= 0)
+                        throw new LambdaError("Sandbox.Timedout", "injected failure after commit in " + cur);
                     data.set(field(s.get("ResultPath")), M.valueToTree(out));
                     error = null;
                     break;
@@ -163,6 +194,10 @@ public class SagaCompensationTest {
                 } catch (Exception ex) {
                     error = ex;
                 }
+                int r = 0;
+                while (r < retriesUsed.length && !matches(s.get("Retry").get(r).get("ErrorEquals"), error)) r++;
+                if (r == retriesUsed.length || retriesUsed[r] >= s.get("Retry").get(r).path("MaxAttempts").asInt(3)) break;
+                retriesUsed[r]++;
             }
             if (error == null) {
                 cur = s.get("Next").asText();
@@ -177,9 +212,7 @@ public class SagaCompensationTest {
 
     static JsonNode matchingCatch(JsonNode state, Exception error) {
         for (JsonNode c : state.path("Catch")) {
-            for (JsonNode name : c.get("ErrorEquals")) {
-                if (name.asText().equals("States.ALL") || name.asText().equals(error.getClass().getName())) return c;
-            }
+            if (matches(c.get("ErrorEquals"), error)) return c;
         }
         return null;
     }
@@ -379,8 +412,62 @@ public class SagaCompensationTest {
         String r = run(input("b5", "Paris", 2000), Map.of());
         String why = outcome(r, "b5");
         assertEquals("FAILED(PaymentError)", r, why);
-        assertEquals(List.of("Process Payment", "Payment Fail"), taskAndTerminalStates(), why);
+        assertEquals(List.of("Process Payment", "Undo Payment", "Payment Fail"), taskAndTerminalStates(), why);
         assertEquals("<none>", status("Travel_Payments", "b5"), why);
+        assertEquals(List.of(), outboxEvents("b5"), why);
+        assertEquals(0, emailsFor("b5").size(), why);
+    }
+
+    @Test
+    void paymentCommittedThenTaskFailsOnceIsRetriedAndBooks() throws Exception {
+        String r = run(input("p1", "Paris", 200), Map.of(), Map.of("Process Payment", 1));
+        String why = outcome(r, "p1");
+        assertEquals("SUCCEEDED", r, why);
+        assertEquals(1, db.get("Travel_Payments").size(), why);
+        assertEquals(1, Collections.frequency(outboxEvents("p1"), "PAYMENT_COMPLETED"), why);
+        List<SendEmailRequest> emails = emailsFor("p1");
+        assertEquals(1, emails.size(), why);
+        assertTrue(emails.get(0).message().subject().data().contains("BOOKING_CONFIRMED"), why);
+        assertTrue(html(emails.get(0)).contains(db.get("Travel_Payments").get("p1").get("transaction_id").s()), why);
+    }
+
+    @Test
+    void paymentCommittedThenEveryAttemptFailsIsRefunded() throws Exception {
+        String r = run(input("p2", "Paris", 200), Map.of(), Map.of("Process Payment", PERMANENT));
+        String why = outcome(r, "p2");
+        assertEquals("FAILED(PaymentError)", r, why);
+        assertEquals(List.of("Process Payment", "Undo Payment", "Payment Fail"), taskAndTerminalStates(), why);
+        assertEquals("REFUNDED", status("Travel_Payments", "p2"), why);
+        assertEquals(List.of("PAYMENT_COMPLETED", "PAYMENT_REFUNDED"), outboxEvents("p2"), why);
+        List<SendEmailRequest> emails = emailsFor("p2");
+        assertEquals(1, emails.size(), why);
+        assertTrue(emails.get(0).message().subject().data().contains("PAYMENT_REFUNDED"), why);
+        assertTrue(html(emails.get(0)).contains("Paris") && html(emails.get(0)).contains("200"), html(emails.get(0)));
+        assertFalse(html(emails.get(0)).contains("null"), html(emails.get(0)));
+    }
+
+    @Test
+    void reusedBookingIdWhosePaymentFailsOtherwiseLeavesTheFirstBooking() throws Exception {
+        assertEquals("SUCCEEDED", run(input("p3", "Paris", 200), Map.of()));
+        Map<String, AttributeValue> firstPayment = new HashMap<>(db.get("Travel_Payments").get("p3"));
+        List<String> firstEvents = outboxEvents("p3");
+        path.clear();
+        paymentConflicts.add("p3");
+
+        String r = run(input("p3", "Atlantis", 300), Map.of());
+        String why = outcome(r, "p3");
+        assertEquals("FAILED(PaymentError)", r, why);
+        assertEquals(List.of("Process Payment", "Undo Payment", "Payment Fail"), taskAndTerminalStates(), why);
+        assertEquals(firstPayment, db.get("Travel_Payments").get("p3"), why);
+        assertEquals(firstEvents, outboxEvents("p3"), why);
+    }
+
+    @Test
+    void undoPaymentFailureEndsCompensationFailed() throws Exception {
+        String r = run(input("p4", "Paris", 200), Map.of("Undo Payment", PERMANENT), Map.of("Process Payment", PERMANENT));
+        String why = outcome(r, "p4");
+        assertEquals("FAILED(CompensationFailed)", r, why);
+        assertEquals("PAYMENT PROCESSED", status("Travel_Payments", "p4"), why);
     }
 
     @Test

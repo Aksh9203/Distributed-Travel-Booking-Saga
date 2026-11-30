@@ -74,11 +74,13 @@ flowchart TD
 
 The state machine definition is in [`infrastructure/step-function.json.example`](infrastructure/step-function.json.example). It starts at `Process Payment`, then runs `Book Flight`, then `Book Hotel`, and ends at `Booking Success`.
 
-The payment runs first so that a declined payment ends the run before any flight or hotel is booked. In that case the run ends at `Payment Fail` with the error `PaymentError`, and no table has a new row.
+The payment runs first so that a declined payment ends the run before any flight or hotel is booked. In that case `Undo Payment` finds no payment and does nothing, the run ends at `Payment Fail` with the error `PaymentError`, and no table has a new row.
+
+A payment can commit and its Lambda call can then fail, for example on a timeout. `Process Payment` retries up to 3 times on a Lambda service error or a function timeout (`Sandbox.Timedout`), and a retry returns the payment that is already written. If the step still fails, `Undo Payment` refunds the payment, and the run ends at `Payment Fail`. If `Undo Payment` fails after all its retries, the run ends with `CompensationFailed`.
 
 ### One booking per booking ID
 
-`Process Payment` claims the booking ID. It writes the payment row only if no row has that `bookingId` yet, using the DynamoDB condition `attribute_not_exists(booking_id)`. The row also stores the Step Functions execution ID.
+`Process Payment` claims the booking ID. It writes the payment row only if no row has that `bookingId` yet, using the DynamoDB condition `attribute_not_exists(booking_id)`. The row also stores the Step Functions execution ID. A refund changes the row only if the row has the refunding execution's ID.
 
 A later run with the same `bookingId` ends at `Duplicate Booking` with the error `DuplicateBooking`. It stops before it charges, books, or undoes anything, so the first booking stays as it was. If one execution runs `Process Payment` twice, the second call returns the first transaction and writes nothing.
 
@@ -146,7 +148,7 @@ The booking path does not wait for email. The state machine has no SNS or SES st
 The consumer emails only two event types, so each booking sends one email:
 
 - `BOOKING_CONFIRMED`, written by `Book Hotel`, the last booking step. It carries the destination, flight number, hotel reference, transaction ID, and amount.
-- `PAYMENT_REFUNDED`, written by `Refund Payment`, the last undo step. It carries the destination, transaction ID, and amount.
+- `PAYMENT_REFUNDED`, written by `Refund Payment`, the last undo step, or by `Undo Payment`. It carries the destination and amount. The event from `Refund Payment` also carries the transaction ID.
 
 The other events (`PAYMENT_COMPLETED`, `FLIGHT_BOOKED`, `FLIGHT_CANCELLED`, `HOTEL_CANCELLED`) still go to SNS, and the consumer does not email them. A declined payment sends no email.
 
@@ -160,7 +162,7 @@ These inputs make a step fail on purpose:
 
 | Input | What fails | How the run ends |
 | :--- | :--- | :--- |
-| `"amount"` above `1000` | `PaymentHandler` throws before it writes anything | `Payment Fail`, error `PaymentError`. No rows. |
+| `"amount"` above `1000` | `PaymentHandler` throws before it writes anything | `Undo Payment` does nothing, and the run ends at `Payment Fail` with `PaymentError`. No rows. |
 | A `bookingId` that an earlier run used | `PaymentHandler`'s conditional write fails | `Duplicate Booking`, error `DuplicateBooking`. No row changes. |
 | `"destination": "Mars"` | `FlightHandler` throws | `Undo Flight` does nothing, `Refund Payment` runs, and the run ends at `Saga Fail` with `SagaRollbackComplete` |
 | `"destination": "Atlantis"` | `HotelHandler` throws | `Undo Hotel` does nothing, `Undo Flight` and `Refund Payment` run, and the run ends at `Saga Fail` with `SagaRollbackComplete` |
@@ -179,7 +181,7 @@ An amount of exactly `1000` is accepted.
   - It sets `AWS_REGION`, which Lambda reserves. Deployment is expected to fail. This comes from the AWS documentation and was not tried.
   - It creates no API Gateway, so `travel-api` has nothing to call.
 - **The template's DLQ alarm notifies no one.** `TravelNotificationDLQAlarm` has no `AlarmActions`.
-- **The tests mock AWS.** No test calls a real AWS service. `SagaCompensationTest` runs the real state machine definition against the real handlers, but it uses a small interpreter in the test code. That interpreter matches `Catch` on `States.ALL` or an exception's class name, and `Retry` on `States.ALL` only.
+- **The tests mock AWS.** No test calls a real AWS service. `SagaCompensationTest` runs the real state machine definition against the real handlers, but it uses a small interpreter in the test code. That interpreter matches `Retry` and `Catch` on `States.ALL` or an exact error name, and does not wait between retries.
 
 ## Repository layout
 
@@ -240,7 +242,7 @@ mvn -B verify
 
 CI runs the same two commands on every pull request and on every push to `main`. The worker tests check these things:
 
-- `SagaCompensationTest` runs the state machine definition against the real handlers and an in-memory DynamoDB mock. It covers the success path, each failure trigger, and undo steps that fail once or keep failing. It also feeds each booking's events through the consumer and checks that the success path and both rollbacks send exactly one email. It checks that a reused `bookingId` stops at `Duplicate Booking` without changing the first booking, and that a repeated `Process Payment` in one execution charges once. It checks that an undo step that commits and is then retried writes its event once, so the customer gets one refund email.
+- `SagaCompensationTest` runs the state machine definition against the real handlers and an in-memory DynamoDB mock. It covers the success path, each failure trigger, and undo steps that fail once or keep failing. It also feeds each booking's events through the consumer and checks that the success path and both rollbacks send exactly one email. It checks that a reused `bookingId` stops at `Duplicate Booking` without changing the first booking, and that a repeated `Process Payment` in one execution charges once. It checks that an undo step that commits and is then retried writes its event once, so the customer gets one refund email. It checks that a payment that commits and then fails once is retried into one booking, that a payment whose every attempt fails is refunded once, and that a run that reused a booked ID does not refund that booking.
 - `WorkersOutboxTest` checks that a payment, a refund, a flight booking, and a hotel booking each send one `TransactWriteItems` request with the business record and the event record. It also checks that `ttl` is 7 days after `createdAt`.
 - `OutboxRelayHandlerTest` checks that the relay publishes `INSERT` records with the three message attributes, and skips `MODIFY` records.
 - `NotificationConsumerHandlerTest` checks SNS envelope removal, HTML escaping, skipped messages with no email, events that are not emailed, and per-message failure reports.
