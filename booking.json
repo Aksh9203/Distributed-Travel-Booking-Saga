@@ -1,7 +1,7 @@
 {
   "userId": "debug-user",
   "destination": "Paris",
-  "userEmail": "xyz@gmail.com",
+  "userEmail": "customer@example.com",
   "amount": 100,
   "bookingId": "debug-123"
 }

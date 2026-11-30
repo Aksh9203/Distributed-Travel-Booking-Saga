@@ -40,7 +40,7 @@ public class NotificationConsumerHandler implements RequestHandler<SQSEvent, SQS
                 .region(Region.of(regionStr))
                 .httpClient(UrlConnectionHttpClient.create())
                 .build();
-        this.fromEmail = System.getenv().getOrDefault("SES_FROM_EMAIL", "noreply@travelbooking.com");
+        this.fromEmail = System.getenv().getOrDefault("SES_FROM_EMAIL", "noreply@example.com");
     }
 
     public NotificationConsumerHandler(SesClient sesClient, String fromEmail) {

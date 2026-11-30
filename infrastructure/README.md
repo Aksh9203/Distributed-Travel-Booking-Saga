@@ -1,8 +1,10 @@
 # Deploy the travel booking saga
 
-This guide deploys the system by hand in the AWS console. The live deployment was built this way.
+This guide deploys the saga and the email pipeline by hand in the AWS console. The live deployment was built this way.
 
-`template.yaml` is an AWS SAM template that has never been deployed. It has known problems, which are listed in [The SAM template](#the-sam-template). Don't rely on it without fixing and testing it first.
+The guide does not set up the API Gateway that `travel-api` calls. In the live deployment, that API Gateway was set up by hand, and its settings are not in this repository. To test a deployment without it, start runs in the Step Functions console as [step 10](#10-check-the-deployment) describes.
+
+`template.yaml` is an AWS Serverless Application Model (SAM) template that has never been deployed. It has known problems, which are listed in [The SAM template](#the-sam-template). Don't rely on it without fixing and testing it first.
 
 Use one region for every resource. The live deployment uses `us-east-1`.
 
@@ -11,6 +13,7 @@ Use one region for every resource. The live deployment uses `us-east-1`.
 You need these things:
 
 - An AWS account and console access.
+- The AWS CLI, for the commands in [Redrive the DLQ](#redrive-the-dlq).
 - Java 21 and Maven 3.9 or later.
 - An email address you can verify in SES.
 
@@ -79,7 +82,7 @@ Set these environment variables:
 
 The table names default to the names in step 2. Set `PAYMENT_TABLE_NAME`, `FLIGHT_TABLE_NAME`, `HOTEL_TABLE_NAME`, or `OUTBOX_TABLE_NAME` only if you used other names. Don't set `AWS_REGION`, because Lambda sets it.
 
-Give each function's execution role these permissions:
+When you create each function, choose to create a new role with basic Lambda permissions. That role lets the function write logs to CloudWatch Logs. Then add these permissions to each function's role:
 
 | Function | Permissions |
 | :--- | :--- |
@@ -113,7 +116,8 @@ Without the relay's trigger, nothing reads the `TravelOutbox` stream, so no emai
 1. In Step Functions, create a **Standard** state machine named `TravelBookingSaga`.
 2. Copy all of `step-function.json.example` into the code editor.
 3. Replace the 7 copies of `<AWS_ACCOUNT_ID>` with your account ID.
-4. Give the state machine's role `lambda:InvokeFunction` on `TravelPaymentFunction`, `TravelFlightFunction`, and `TravelHotelFunction`.
+4. If you deploy outside `us-east-1`, replace the 7 copies of `us-east-1` with your region. Do the same in the event pattern in step 9.
+5. The console creates a role for the state machine when you create it. Add `lambda:InvokeFunction` on `TravelPaymentFunction`, `TravelFlightFunction`, and `TravelHotelFunction` to that role.
 
 Deploy the jar from step 1 before you save a new state machine definition. The definition calls the hotel and flight functions with `CANCEL`, and an older jar handles `CANCEL` differently. It also calls `REFUND` after a failed payment, and an older jar can then refund a booking that another execution paid for.
 
@@ -122,7 +126,7 @@ Deploy the jar from step 1 before you save a new state machine definition. The d
 A run that ends with the error `CompensationFailed` needs a person to repair the records. The Step Functions metric `ExecutionsFailed` cannot tell these runs apart from declined payments, so use an EventBridge rule:
 
 1. Create a **Standard** SNS topic named `TravelBookingOpsAlerts`. Leave encryption off. Add an **Email** subscription to your address and confirm it from your inbox. Don't use `TravelBookingAlerts`, because the notification queue reads that topic.
-2. In EventBridge, open **Event buses**, open the `default` bus, and create a rule named `TravelSagaCompensationFailed`. Don't use **Scheduled rules**, because those rules only run on a timer.
+2. In EventBridge, open **Event buses**, open the `default` bus, and create a rule named `TravelSagaCompensationFailed`. Make it a rule with an event pattern. Don't use **Scheduled rules**, because those rules only run on a timer.
 3. Use this event pattern. Replace the ARN with your state machine's ARN:
    ```json
    {
@@ -189,7 +193,11 @@ You can also choose **Start DLQ redrive** on the DLQ's page in the SQS console.
 
 ## The SAM template
 
-`template.yaml` describes the same tables, topic, queues, and functions, with an `-${Environment}` suffix on each name. It has never been deployed, and these problems are known:
+`template.yaml` describes the four tables, an SNS topic, the two notification queues, the five functions, and the state machine. The tables keep the names in step 2. The topic is named `TravelBookingEventsTopic-${Environment}`, not `TravelBookingAlerts`. The queues, the functions, and the state machine have an `-${Environment}` suffix. The template has no `TravelOutboxRelayFailures` queue, no `TravelBookingOpsAlerts` topic, and no EventBridge rule.
+
+The table names have no suffix, so only one stage fits in each account and region. The `Environment` parameter's description still lists `dev`, `staging`, and `prod`.
+
+The template has never been deployed, and these problems are known:
 
 - `DefinitionUri` points at `step-function.json`, which is gitignored. Only the `.example` file is in the repository.
 - The ARNs in the `.example` file name functions without the `-${Environment}` suffix, and they ignore the template's `DefinitionSubstitutions`.
