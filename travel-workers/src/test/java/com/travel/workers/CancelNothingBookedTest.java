@@ -16,7 +16,7 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.*;
 
-/** Cancelling a booking that was never written is a no-op success; any other cancelled transaction still fails. */
+/** An undo step with nothing left to undo is a no-op success; any other cancelled transaction still fails. */
 public class CancelNothingBookedTest {
 
     private static Object cancel(String service, String firstReason) {
@@ -28,18 +28,23 @@ public class CancelNothingBookedTest {
                 .build());
         Context ctx = mock(Context.class);
         when(ctx.getLogger()).thenReturn(mock(LambdaLogger.class));
-        RequestHandler<Map<String, Object>, ?> handler = service.equals("flight") ? new FlightHandler(ddb) : new HotelHandler(ddb);
-        return handler.handleRequest(Map.of("action", "CANCEL", "bookingId", "never-booked", "userEmail", "u@example.com"), ctx);
+        RequestHandler<Map<String, Object>, ?> handler = switch (service) {
+            case "flight" -> new FlightHandler(ddb);
+            case "hotel" -> new HotelHandler(ddb);
+            default -> new PaymentHandler(ddb);
+        };
+        String action = service.equals("payment") ? "REFUND" : "CANCEL";
+        return handler.handleRequest(Map.of("action", action, "bookingId", "never-booked", "userEmail", "u@example.com"), ctx);
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"flight", "hotel"})
+    @ValueSource(strings = {"flight", "hotel", "payment"})
     void conditionalCheckFailedMeansNothingToUndo(String service) {
         assertNotNull(cancel(service, "ConditionalCheckFailed"));
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"flight", "hotel"})
+    @ValueSource(strings = {"flight", "hotel", "payment"})
     void otherCancellationReasonsAreRethrown(String service) {
         assertThrows(TransactionCanceledException.class, () -> cancel(service, "TransactionConflict"));
     }

@@ -56,8 +56,9 @@ public class SagaCompensationTest {
             TransactWriteItemsRequest r = inv.getArgument(0);
             // the only conditions the handlers use; a failed check cancels the whole transaction, as in DynamoDB
             List<CancellationReason> reasons = r.transactItems().stream().map(t -> {
-                if (t.update() != null && "attribute_exists(booking_id)".equals(t.update().conditionExpression())
-                        && !db.getOrDefault(t.update().tableName(), Map.of()).containsKey(t.update().key().get("booking_id").s()))
+                if (t.update() != null && t.update().conditionExpression() != null
+                        && !holds(t.update().conditionExpression(), db.getOrDefault(t.update().tableName(), Map.of()).get(t.update().key().get("booking_id").s()),
+                                t.update().expressionAttributeNames(), t.update().expressionAttributeValues()))
                     return CancellationReason.builder().code("ConditionalCheckFailed").build();
                 if (t.put() != null && "attribute_not_exists(booking_id)".equals(t.put().conditionExpression())) {
                     Map<String, AttributeValue> old = db.getOrDefault(t.put().tableName(), Map.of()).get(t.put().item().get("booking_id").s());
@@ -89,12 +90,29 @@ public class SagaCompensationTest {
                 "TravelHotelFunction", new HotelHandler(ddb));
     }
 
+    /** Evaluates the update conditions the handlers use: clauses joined by AND, each attribute_exists(booking_id), "#n = :v" or "#n <> :v". */
+    static boolean holds(String condition, Map<String, AttributeValue> item, Map<String, String> names, Map<String, AttributeValue> values) {
+        for (String clause : condition.split(" AND ")) {
+            String[] t = clause.split(" ");
+            AttributeValue actual = item == null || t.length != 3 ? null : item.get(names.get(t[0]));
+            boolean ok;
+            if (clause.equals("attribute_exists(booking_id)")) ok = item != null;
+            // as in DynamoDB, a comparison with a missing attribute is false, "<>" included
+            else if (t.length == 3 && t[1].equals("=")) ok = actual != null && actual.equals(values.get(t[2]));
+            else if (t.length == 3 && t[1].equals("<>")) ok = actual != null && !actual.equals(values.get(t[2]));
+            else throw new IllegalArgumentException("mock cannot evaluate condition: " + clause);
+            if (!ok) return false;
+        }
+        return true;
+    }
+
     /**
      * Minimal ASL interpreter for the subset this definition uses: Task (Parameters, ResultPath, Retry, Catch),
      * Choice (IsPresent), Fail, Succeed. failures[state] = how many attempts of that state throw before one succeeds.
      * Catch matches States.ALL or the thrown exception's class name, as Lambda reports Java errors. $$.Execution.Id is a
      * new id per run(). shortcut: Retry matches States.ALL only and backoff is not slept, extend if the ASL names errors there.
-     * States in failAfterCommit run their handler (committing its writes) and then fail, like a timeout after commit.
+     * States in failAfterCommit run their handler (committing its writes) and then fail on the first attempt, like a timeout
+     * after commit; any Retry attempts then run normally.
      * A missing ".$" path throws out of run(): States.Runtime fails the execution and no Catch can handle it.
      * Returns "SUCCEEDED", "FAILED(<Error>)" for a Fail state, or "FAILED(States.TaskFailed)" for an uncaught error.
      */
@@ -136,7 +154,7 @@ public class SagaCompensationTest {
                     if (remaining.merge(cur, -1, Integer::sum) >= 0)
                         throw new RuntimeException("injected transient error in " + cur);
                     Object out = handler.getClass().getMethod("handleRequest", Map.class, Context.class).invoke(handler, params, ctx);
-                    if (failAfterCommit.contains(cur)) throw new RuntimeException("injected failure after commit in " + cur);
+                    if (failAfterCommit.contains(cur) && attempt == 0) throw new RuntimeException("injected failure after commit in " + cur);
                     data.set(field(s.get("ResultPath")), M.valueToTree(out));
                     error = null;
                     break;
@@ -417,5 +435,33 @@ public class SagaCompensationTest {
         assertEquals("CONFIRMED", status("Travel_Hotels", "b10"), why);
         assertEquals("CANCELLED", status("Travel_Flights", "b10"), why);
         assertEquals("REFUNDED", status("Travel_Payments", "b10"), why);
+    }
+
+    @Test
+    void refundCommittedThenRetriedSendsOneRefundEmail() throws Exception {
+        String r = run(input("u1", "Mars", 250), Map.of(), Set.of("Refund Payment"));
+        String why = outcome(r, "u1");
+        assertEquals("FAILED(SagaRollbackComplete)", r, why);
+        assertEquals("REFUNDED", status("Travel_Payments", "u1"), why);
+        assertEquals(1, emailsFor("u1").size(), why);
+        assertEquals(List.of("PAYMENT_COMPLETED", "PAYMENT_REFUNDED"), outboxEvents("u1"), why);
+    }
+
+    @Test
+    void flightCancelCommittedThenRetriedWritesOneCancelEvent() throws Exception {
+        String r = run(input("u2", "Atlantis", 200), Map.of(), Set.of("Undo Flight"));
+        String why = outcome(r, "u2");
+        assertEquals("FAILED(SagaRollbackComplete)", r, why);
+        assertEquals("CANCELLED", status("Travel_Flights", "u2"), why);
+        assertEquals(1, Collections.frequency(outboxEvents("u2"), "FLIGHT_CANCELLED"), why);
+    }
+
+    @Test
+    void hotelCancelCommittedThenRetriedWritesOneCancelEvent() throws Exception {
+        String r = run(input("u3", "Paris", 200), Map.of(), Set.of("Book Hotel", "Undo Hotel"));
+        String why = outcome(r, "u3");
+        assertEquals("FAILED(SagaRollbackComplete)", r, why);
+        assertEquals("CANCELLED", status("Travel_Hotels", "u3"), why);
+        assertEquals(1, Collections.frequency(outboxEvents("u3"), "HOTEL_CANCELLED"), why);
     }
 }

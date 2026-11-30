@@ -109,7 +109,14 @@ public class PaymentHandler implements RequestHandler<Map<String, Object>, Payme
 
         context.getLogger().log("Compensating Transaction: Refunding Payment for Booking ID: " + bookingId);
 
-        updateStatusToRefundedAndOutbox(bookingId, transactionId, amount, userEmail, (String) input.get("destination"));
+        try {
+            updateStatusToRefundedAndOutbox(bookingId, transactionId, amount, userEmail, (String) input.get("destination"));
+        } catch (TransactionCanceledException e) {
+            // the update is item 0, conditioned on a processed payment: a retry after this refund committed finds it refunded
+            if (!e.hasCancellationReasons() || !"ConditionalCheckFailed".equals(e.cancellationReasons().get(0).code())) throw e;
+            context.getLogger().log("No payment to refund for Booking ID: " + bookingId);
+            return new PaymentResponse(bookingId, "SUCCESS", "Nothing to refund", null, null);
+        }
         return new PaymentResponse(bookingId, "SUCCESS", "PAYMENT REFUNDED", transactionId, amount);
     }
 
@@ -166,8 +173,10 @@ public class PaymentHandler implements RequestHandler<Map<String, Object>, Payme
                 .tableName(tableName)
                 .key(key)
                 .updateExpression("SET #s = :newStatus")
+                .conditionExpression("#s = :processed")
                 .expressionAttributeNames(Collections.singletonMap("#s", "status"))
-                .expressionAttributeValues(Collections.singletonMap(":newStatus", AttributeValue.builder().s("REFUNDED").build()))
+                .expressionAttributeValues(Map.of(":newStatus", AttributeValue.builder().s("REFUNDED").build(),
+                        ":processed", AttributeValue.builder().s("PAYMENT PROCESSED").build()))
                 .build();
 
         Map<String, Object> outboxPayload = new HashMap<>();

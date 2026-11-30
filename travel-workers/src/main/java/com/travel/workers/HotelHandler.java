@@ -90,7 +90,7 @@ public class HotelHandler implements RequestHandler<Map<String, Object>, HotelRe
         try {
             updateStatusToCancelledAndOutbox(bookingId, hotelNumber, userEmail);
         } catch (TransactionCanceledException e) {
-            // the update is item 0 and conditioned on the row existing: no row means this step never booked anything
+            // the update is item 0, conditioned on a row not yet cancelled: never booked, or a retry after this cancel committed
             if (!e.hasCancellationReasons() || !"ConditionalCheckFailed".equals(e.cancellationReasons().get(0).code())) throw e;
             context.getLogger().log("No hotel booking to cancel for Booking ID: " + bookingId);
             return new HotelResponse(bookingId, "SUCCESS", "Nothing to cancel", null);
@@ -151,7 +151,7 @@ public class HotelHandler implements RequestHandler<Map<String, Object>, HotelRe
                 .tableName(tableName)
                 .key(key)
                 .updateExpression("SET #s = :newStatus")
-                .conditionExpression("attribute_exists(booking_id)")
+                .conditionExpression("attribute_exists(booking_id) AND #s <> :newStatus")
                 .expressionAttributeNames(Collections.singletonMap("#s", "status"))
                 .expressionAttributeValues(Collections.singletonMap(":newStatus", AttributeValue.builder().s("CANCELLED").build()))
                 .build();
