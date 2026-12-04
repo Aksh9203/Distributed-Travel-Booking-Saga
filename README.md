@@ -82,7 +82,7 @@ The state machine definition is in [`infrastructure/step-function.json.example`]
 
 A rejected booking ends at `Fraud Rejected` with the error `FraudRejected`. Nothing is charged or booked, and no email is sent.
 
-Each attempt is one row in the `Travel_RiskEvents` table. The row is keyed by `user_id` and by the run's start time plus its execution ID, and DynamoDB deletes it after a day (TTL). The check counts that user's rows from the 10 minutes before the run started. A retried call writes the same row again, so it never counts one booking twice.
+Each attempt is one row in the `Travel_RiskEvents` table. The row is keyed by `user_id` and by the run's start time plus its execution ID, and it expires after a day: DynamoDB's TTL deletes expired rows, usually within a few days. Old rows never affect the count, because the check reads only the last 10 minutes. The check counts that user's rows from the 10 minutes before the run started. A retried call writes the same row again, so it never counts one booking twice.
 
 If `Assess Risk` itself keeps failing, for example while DynamoDB is unavailable, it is retried 3 times and then the run ends at `Risk Check Failed` with the error `RiskCheckError`. Nothing is charged. The check fails closed: while it cannot run, no booking goes through unchecked.
 

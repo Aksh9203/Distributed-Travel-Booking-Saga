@@ -124,8 +124,8 @@ Without the relay's trigger, nothing reads the `TravelOutbox` stream, so no emai
 
 When you update an existing deployment, follow this order:
 1. Create the `Travel_RiskEvents` table.
-2. Create `TravelRiskFunction` from the jar in step 1. Upload the same jar to `TravelFlightFunction`, `TravelHotelFunction`, `TravelOutboxRelayFunction`, and `TravelNotificationConsumerFunction`.
-3. Save the new state machine definition.
+2. Create `TravelRiskFunction` from the jar in step 1, and give its role the step 6 permissions. Upload the same jar to `TravelFlightFunction`, `TravelHotelFunction`, `TravelOutboxRelayFunction`, and `TravelNotificationConsumerFunction`.
+3. Add `lambda:InvokeFunction` on `TravelRiskFunction` to the state machine's role, then save the new state machine definition. Without that permission, every booking ends at `Risk Check Failed`.
 4. Upload the jar to `TravelPaymentFunction`.
 
 The flight and hotel functions get the new jar before the definition because the definition calls them with `CANCEL`, and an older jar handles `CANCEL` differently. The payment function gets it last because the new jar no longer caps the amount at 1000, so it must not run before the risk check does. Do steps 3 and 4 close together: until step 4, the payment function runs its older jar, and a payment jar built before commit `8287aa3` can refund a booking that another execution paid for.
@@ -154,7 +154,7 @@ To test the rule, change `CompensationFailed` to `PaymentError` and start a run 
 
 ## 10. Check the deployment
 
-In Step Functions, open `TravelBookingSaga` and choose **Start execution**. Each input needs all five fields, or the run fails with `States.Runtime` before any step runs. Use a recipient address that SES accepts, a new `bookingId` for each run except test D, and a new `userId` for each test except tests D and V. Four runs by one `userId` within 10 minutes trip the velocity rule.
+In Step Functions, open `TravelBookingSaga` and choose **Start execution**. Each input needs all five fields, or the run fails with `States.Runtime` at the first step that reads the missing one. A run missing `destination` passes `Assess Risk` first, so it uses up one of that `userId`'s 3 attempts. Use a recipient address that SES accepts, a new `bookingId` for each run except test D, and a new `userId` for each test except tests D and V. Four runs by one `userId` within 10 minutes trip the velocity rule.
 
 | Test | Input change | Expected end | Expected emails |
 | :--- | :--- | :--- | :--- |
