@@ -1,7 +1,61 @@
 {
-  "Comment": "Payment-First Serverless Travel Booking Saga with Decoupled Event-Driven Notifications",
-  "StartAt": "Process Payment",
+  "Comment": "Payment-First Serverless Travel Booking Saga with a Pre-Payment Risk Check and Decoupled Event-Driven Notifications",
+  "StartAt": "Assess Risk",
   "States": {
+    "Assess Risk": {
+      "Type": "Task",
+      "Resource": "arn:aws:lambda:us-east-1:<AWS_ACCOUNT_ID>:function:TravelRiskFunction",
+      "Parameters": {
+        "userId.$": "$.userId",
+        "amount.$": "$.amount",
+        "executionId.$": "$$.Execution.Id",
+        "startTime.$": "$$.Execution.StartTime"
+      },
+      "ResultPath": "$.riskResult",
+      "Next": "Process Payment",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "com.travel.workers.RiskRejectedException"
+          ],
+          "MaxAttempts": 0
+        },
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "IntervalSeconds": 1,
+          "BackoffRate": 2,
+          "MaxAttempts": 3
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "com.travel.workers.RiskRejectedException"
+          ],
+          "Next": "Fraud Rejected",
+          "ResultPath": "$.errorInfo"
+        },
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "Next": "Risk Check Failed",
+          "ResultPath": "$.errorInfo"
+        }
+      ]
+    },
+    "Fraud Rejected": {
+      "Type": "Fail",
+      "Cause": "The risk check rejected this booking. Nothing was charged or booked.",
+      "Error": "FraudRejected"
+    },
+    "Risk Check Failed": {
+      "Type": "Fail",
+      "Cause": "The risk check could not run. Nothing was charged or booked.",
+      "Error": "RiskCheckError"
+    },
     "Process Payment": {
       "Type": "Task",
       "Resource": "arn:aws:lambda:us-east-1:<AWS_ACCOUNT_ID>:function:TravelPaymentFunction",
