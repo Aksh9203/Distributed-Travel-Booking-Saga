@@ -47,6 +47,8 @@ flowchart TD
     APIGW -->|"Start execution"| SFN["Step Functions: TravelBookingSaga"]
 
     subgraph Booking["Booking path (synchronous)"]
+        SFN -->|"check"| Risk["TravelRiskFunction"]
+        Risk -->|"PutItem, Query"| RiskT[("Travel_RiskEvents")]
         SFN -->|"PAY"| Pay["TravelPaymentFunction"]
         SFN -->|"BOOK"| Flight["TravelFlightFunction"]
         SFN -->|"BOOK"| Hotel["TravelHotelFunction"]
@@ -70,9 +72,21 @@ flowchart TD
 
 ## How the saga runs
 
-### Payment first
+### Risk check first
 
-The state machine definition is in [`infrastructure/step-function.json.example`](infrastructure/step-function.json.example). It starts at `Process Payment`, then runs `Book Flight`, then `Book Hotel`, and ends at `Booking Success`.
+The state machine definition is in [`infrastructure/step-function.json.example`](infrastructure/step-function.json.example). It starts at `Assess Risk`, then runs `Process Payment`, `Book Flight`, and `Book Hotel`, and ends at `Booking Success`.
+
+`Assess Risk` runs `RiskHandler` before anything is charged. It rejects a booking if either rule applies:
+- The amount is over 1000. An amount of exactly 1000 passes.
+- The same `userId` has made more than 3 booking attempts in the last 10 minutes, counting this one. Rejected attempts count too, so someone who keeps retrying stays blocked until they stop for 10 minutes.
+
+A rejected booking ends at `Fraud Rejected` with the error `FraudRejected`. Nothing is charged or booked, and no email is sent.
+
+Each attempt is one row in the `Travel_RiskEvents` table. The row is keyed by `user_id` and by the run's start time plus its execution ID, and DynamoDB deletes it after a day (TTL). The check counts that user's rows from the 10 minutes before the run started. A retried call writes the same row again, so it never counts one booking twice.
+
+If `Assess Risk` itself keeps failing, for example while DynamoDB is unavailable, it is retried 3 times and then the run ends at `Risk Check Failed` with the error `RiskCheckError`. Nothing is charged. The check fails closed: while it cannot run, no booking goes through unchecked.
+
+### Payment first
 
 The payment runs first so that a declined payment ends the run before any flight or hotel is booked. In that case `Undo Payment` finds no payment and does nothing, the run ends at `Payment Fail` with the error `PaymentError`, and no table has a new row.
 
@@ -82,7 +96,7 @@ A payment can commit and its Lambda call can then fail, for example on a timeout
 
 `Process Payment` claims the booking ID. It writes the payment row only if no row has that `bookingId` yet, using the DynamoDB condition `attribute_not_exists(booking_id)`. The row also stores the Step Functions execution ID. A refund changes the row only if the row has the refunding execution's ID.
 
-A later run with the same `bookingId` and a valid amount (above 0 and at most 1000) ends at `Duplicate Booking` with the error `DuplicateBooking`. It stops before it charges, books, or undoes anything, so the first booking stays as it was. If one execution runs `Process Payment` twice, the second call returns the first transaction and writes nothing.
+A later run with the same `bookingId`, an amount above 0, and a booking that passes the risk check ends at `Duplicate Booking` with the error `DuplicateBooking`. It stops before it charges, books, or undoes anything, so the first booking stays as it was. If one execution runs `Process Payment` twice, the second call returns the first transaction and writes nothing.
 
 A declined payment writes no row, so its `bookingId` can be used again. A booking that was rolled back keeps its `bookingId`. In the live deployment, the hand-built API Gateway starts each run with `StartExecution` and does not wait for the run to end. A `travel-api` caller therefore does not see `DuplicateBooking`. The error shows on the execution in Step Functions.
 
@@ -162,7 +176,9 @@ These inputs make a step fail on purpose:
 
 | Input | What fails | How the run ends |
 | :--- | :--- | :--- |
-| `"amount"` above `1000`, or `0` or less | `PaymentHandler` throws before it writes anything | `Undo Payment` does nothing, and the run ends at `Payment Fail` with `PaymentError`. No rows. |
+| `"amount"` above `1000` | `RiskHandler` rejects the booking | `Fraud Rejected`, error `FraudRejected`. No payment row. |
+| A 4th run by one `userId` within 10 minutes | `RiskHandler` rejects the booking | `Fraud Rejected`, error `FraudRejected`. No payment row. |
+| `"amount"` `0` or less | `PaymentHandler` throws before it writes anything | `Undo Payment` does nothing, and the run ends at `Payment Fail` with `PaymentError`. No rows. |
 | A `bookingId` that an earlier run used | `PaymentHandler`'s conditional write fails | `Duplicate Booking`, error `DuplicateBooking`. No row changes. |
 | `"destination": "Mars"` | `FlightHandler` throws | `Undo Flight` does nothing, `Refund Payment` runs, and the run ends at `Saga Fail` with `SagaRollbackComplete` |
 | `"destination": "Atlantis"` | `HotelHandler` throws | `Undo Hotel` does nothing, `Undo Flight` and `Refund Payment` run, and the run ends at `Saga Fail` with `SagaRollbackComplete` |
@@ -175,7 +191,9 @@ An amount of exactly `1000` is accepted.
 - **A customer can get a confirmation and then a refund email.** If `Book Hotel` writes its records and its task then fails, for example on a timeout, the run rolls back after the `BOOKING_CONFIRMED` event is already written.
 - **The relay can send an event twice.** A retried batch publishes again the records that already went out, so a customer can get a duplicate email.
 - **Two runs with the same `bookingId` at the same moment can end at `Payment Fail`, not `Duplicate Booking`.** DynamoDB can cancel one of the two payment writes with a transaction conflict instead of a failed condition. That run refunds nothing, because its refund is limited to its own execution ID, and nothing is charged twice.
-- **Missing input fields fail the run before any step.** If the input has no `destination`, for example, Step Functions raises `States.Runtime`. A `Catch` cannot handle that error. The run fails at `Process Payment` without calling the Lambda function, so nothing is written.
+- **Missing input fields fail the run.** If the input has no `destination`, for example, Step Functions raises `States.Runtime`. A `Catch` cannot handle that error. The run fails at the first step that reads the field, without calling its Lambda function: `Assess Risk` reads `userId` and `amount`, and `Process Payment` reads the rest. Nothing is charged. A `userId` that is present but empty or null ends at `Fraud Rejected`.
+- **The velocity rule is easy to get around.** It counts by `userId`, which the caller supplies, so a different `userId` starts a fresh count.
+- **Manual tests that reuse one `userId` hit the velocity limit.** The 4th run within 10 minutes ends at `Fraud Rejected`.
 - **The SAM template is unverified.** It has never been deployed. Four problems are known:
   - It points at `step-function.json`, which is gitignored, so the file is missing.
   - The ARNs in the `.example` file do not match the template's function names, which end in `-${Environment}`.
@@ -213,6 +231,8 @@ The tree below matches `git ls-files`, with the IDE files, the dotfiles, and `tr
     ├── pom.xml
     └── src/
         ├── main/java/com/travel/workers/
+        │   ├── RiskHandler.java
+        │   ├── RiskRejectedException.java  # Error for a rejected booking
         │   ├── PaymentHandler.java
         │   ├── DuplicateBookingException.java  # Error for a reused booking ID
         │   ├── FlightHandler.java
@@ -227,6 +247,8 @@ The tree below matches `git ls-files`, with the IDE files, the dotfiles, and `tr
             ├── NotificationConsumerHandlerTest.java
             ├── OutboxRelayHandlerTest.java
             ├── PaymentAmountTest.java
+            ├── RiskHandlerTest.java
+            ├── RiskTableMock.java          # In-memory Travel_RiskEvents for tests
             ├── SagaCompensationTest.java
             └── WorkersOutboxTest.java
 ```
@@ -244,7 +266,8 @@ mvn -B verify
 
 CI runs the same two commands on every pull request and on every push to `main`. The worker tests check these things:
 
-- `SagaCompensationTest` runs the state machine definition against the real handlers and an in-memory DynamoDB mock. It covers the success path, each failure trigger, and undo steps that fail once or keep failing. It also feeds each booking's events through the consumer and checks that the success path and both rollbacks send exactly one email. It checks that a reused `bookingId` stops at `Duplicate Booking` without changing the first booking, and that a repeated `Process Payment` in one execution charges once. It checks that an undo step that commits and is then retried writes its event once, so the customer gets one refund email. It checks that a payment that commits and then fails once is retried into one booking, that a payment whose every attempt fails is refunded once, and that a run that reused a booked ID does not refund that booking.
+- `SagaCompensationTest` runs the state machine definition against the real handlers and an in-memory DynamoDB mock. It covers the success path, each failure trigger, and undo steps that fail once or keep failing. It also feeds each booking's events through the consumer and checks that the success path and both rollbacks send exactly one email. It checks that a reused `bookingId` stops at `Duplicate Booking` without changing the first booking, and that a repeated `Process Payment` in one execution charges once. It checks that an undo step that commits and is then retried writes its event once, so the customer gets one refund email. It checks that a payment that commits and then fails once is retried into one booking, that a payment whose every attempt fails is refunded once, and that a run that reused a booked ID does not refund that booking. It checks that an amount over 1000 and a 4th run by one user within 10 minutes end at `Fraud Rejected` before payment, that a risk check that keeps failing ends at `Risk Check Failed` with nothing charged, and that a risk check throttled once by DynamoDB is retried into one booking.
+- `RiskHandlerTest` checks both risk rules, that a retried call counts its attempt once, the edges of the 10-minute window, start times with and without milliseconds, amounts sent as text, and that an empty `userId` writes nothing.
 - `WorkersOutboxTest` checks that a payment, a refund, a flight booking, and a hotel booking each send one `TransactWriteItems` request with the business record and the event record. It also checks that `ttl` is 7 days after `createdAt`.
 - `OutboxRelayHandlerTest` checks that the relay publishes `INSERT` records with the three message attributes, and skips `MODIFY` records.
 - `NotificationConsumerHandlerTest` checks SNS envelope removal, HTML escaping, skipped messages with no email, events that are not emailed, and per-message failure reports.

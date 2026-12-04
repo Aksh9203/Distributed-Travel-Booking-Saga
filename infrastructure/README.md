@@ -26,11 +26,11 @@ cd travel-workers
 mvn -B package
 ```
 
-Maven writes `travel-workers/target/travel-workers-1.0-SNAPSHOT.jar`, which is about 21 MB and contains every dependency. All five Lambda functions use this one jar. Don't upload `original-travel-workers-1.0-SNAPSHOT.jar`, because it has no dependencies.
+Maven writes `travel-workers/target/travel-workers-1.0-SNAPSHOT.jar`, which is about 21 MB and contains every dependency. All six Lambda functions use this one jar. Don't upload `original-travel-workers-1.0-SNAPSHOT.jar`, because it has no dependencies.
 
 ## 2. Create the DynamoDB tables
 
-Create four tables:
+Create five tables:
 
 | Table | Partition key | Extra settings |
 | :--- | :--- | :--- |
@@ -38,6 +38,7 @@ Create four tables:
 | `Travel_Flights` | `booking_id`, String | None |
 | `Travel_Hotels` | `booking_id`, String | None |
 | `TravelOutbox` | `eventId`, String | DynamoDB stream with view type **New image**. TTL on the attribute `ttl`. |
+| `Travel_RiskEvents` | `user_id`, String | Sort key `attempt_key`, String. TTL on the attribute `expires_at`. Provisioned capacity of 1 read and 1 write unit, which the AWS free tier covers. Turn auto scaling off, because it creates CloudWatch alarms. |
 
 ## 3. Create the SNS topic
 
@@ -63,10 +64,11 @@ If your account is in the SES sandbox, also verify every address that receives b
 
 ## 6. Create the Lambda functions
 
-Create five functions with runtime **Java 21**, a 30 second timeout, and 512 MB of memory. Upload the jar from step 1 to each one, and set the handler:
+Create six functions with runtime **Java 21**, a 30 second timeout, and 512 MB of memory. Upload the jar from step 1 to each one, and set the handler:
 
 | Function | Handler |
 | :--- | :--- |
+| `TravelRiskFunction` | `com.travel.workers.RiskHandler::handleRequest` |
 | `TravelPaymentFunction` | `com.travel.workers.PaymentHandler::handleRequest` |
 | `TravelFlightFunction` | `com.travel.workers.FlightHandler::handleRequest` |
 | `TravelHotelFunction` | `com.travel.workers.HotelHandler::handleRequest` |
@@ -80,12 +82,13 @@ Set these environment variables:
 | `TravelOutboxRelayFunction` | `SNS_TOPIC_ARN` | The ARN of `TravelBookingAlerts`. The fallback ARN in the code does not exist. |
 | `TravelNotificationConsumerFunction` | `SES_FROM_EMAIL` | The sender you verified in step 5 |
 
-The table names default to the names in step 2. Set `PAYMENT_TABLE_NAME`, `FLIGHT_TABLE_NAME`, `HOTEL_TABLE_NAME`, or `OUTBOX_TABLE_NAME` only if you used other names. Don't set `AWS_REGION`, because Lambda sets it.
+The table names default to the names in step 2. Set `RISK_TABLE_NAME`, `PAYMENT_TABLE_NAME`, `FLIGHT_TABLE_NAME`, `HOTEL_TABLE_NAME`, or `OUTBOX_TABLE_NAME` only if you used other names. Don't set `AWS_REGION`, because Lambda sets it.
 
 When you create each function, choose to create a new role with basic Lambda permissions. That role lets the function write logs to CloudWatch Logs. Then add these permissions to each function's role:
 
 | Function | Permissions |
 | :--- | :--- |
+| `TravelRiskFunction` | `dynamodb:PutItem` and `dynamodb:Query` on `Travel_RiskEvents` |
 | `TravelPaymentFunction` | `dynamodb:PutItem` and `dynamodb:UpdateItem` on `Travel_Payments` and `TravelOutbox` |
 | `TravelFlightFunction` | `dynamodb:PutItem` and `dynamodb:UpdateItem` on `Travel_Flights` and `TravelOutbox` |
 | `TravelHotelFunction` | `dynamodb:PutItem` and `dynamodb:UpdateItem` on `Travel_Hotels` and `TravelOutbox` |
@@ -115,11 +118,17 @@ Without the relay's trigger, nothing reads the `TravelOutbox` stream, so no emai
 
 1. In Step Functions, create a **Standard** state machine named `TravelBookingSaga`.
 2. Copy all of `step-function.json.example` into the code editor.
-3. Replace the 7 copies of `<AWS_ACCOUNT_ID>` with your account ID.
-4. If you deploy outside `us-east-1`, replace the 7 copies of `us-east-1` with your region. Do the same in the event pattern in step 9.
-5. The console creates a role for the state machine when you create it. Add `lambda:InvokeFunction` on `TravelPaymentFunction`, `TravelFlightFunction`, and `TravelHotelFunction` to that role.
+3. Replace the 8 copies of `<AWS_ACCOUNT_ID>` with your account ID.
+4. If you deploy outside `us-east-1`, replace the 8 copies of `us-east-1` with your region. Do the same in the event pattern in step 9.
+5. The console creates a role for the state machine when you create it. Add `lambda:InvokeFunction` on `TravelRiskFunction`, `TravelPaymentFunction`, `TravelFlightFunction`, and `TravelHotelFunction` to that role.
 
-Deploy the jar from step 1 before you save a new state machine definition. The definition calls the hotel and flight functions with `CANCEL`, and an older jar handles `CANCEL` differently. It also calls `REFUND` after a failed payment, and an older jar can then refund a booking that another execution paid for.
+When you update an existing deployment, follow this order:
+1. Create the `Travel_RiskEvents` table.
+2. Create `TravelRiskFunction` from the jar in step 1. Upload the same jar to `TravelFlightFunction`, `TravelHotelFunction`, `TravelOutboxRelayFunction`, and `TravelNotificationConsumerFunction`.
+3. Save the new state machine definition.
+4. Upload the jar to `TravelPaymentFunction`.
+
+The flight and hotel functions get the new jar before the definition because the definition calls them with `CANCEL`, and an older jar handles `CANCEL` differently. The payment function gets it last because the new jar no longer caps the amount at 1000, so it must not run before the risk check does. Do steps 3 and 4 close together: until step 4, the payment function runs its older jar, and a payment jar built before commit `8287aa3` can refund a booking that another execution paid for.
 
 ## 9. Get an email when a rollback fails
 
@@ -141,11 +150,11 @@ A run that ends with the error `CompensationFailed` needs a person to repair the
    ```
 4. Set the target to the SNS topic `TravelBookingOpsAlerts`.
 
-To test the rule, change `CompensationFailed` to `PaymentError` and start a run with an amount above 1000. An email from AWS Notifications should arrive within about a minute. Then change the pattern back.
+To test the rule, change `CompensationFailed` to `PaymentError` and start a run with an amount of 0. An email from AWS Notifications should arrive within about a minute. Then change the pattern back.
 
 ## 10. Check the deployment
 
-In Step Functions, open `TravelBookingSaga` and choose **Start execution**. Each input needs all five fields, or the run fails with `States.Runtime` before any step runs. Use a recipient address that SES accepts, and a new `bookingId` for each run except test D.
+In Step Functions, open `TravelBookingSaga` and choose **Start execution**. Each input needs all five fields, or the run fails with `States.Runtime` before any step runs. Use a recipient address that SES accepts, a new `bookingId` for each run except test D, and a new `userId` for each test except tests D and V. Four runs by one `userId` within 10 minutes trip the velocity rule.
 
 | Test | Input change | Expected end | Expected emails |
 | :--- | :--- | :--- | :--- |
@@ -153,6 +162,10 @@ In Step Functions, open `TravelBookingSaga` and choose **Start execution**. Each
 | B. Hotel full | `"destination": "Atlantis"` | `Saga Fail`, error `SagaRollbackComplete` | 1: `PAYMENT_REFUNDED` |
 | C. Flight fails | `"destination": "Mars"` | `Saga Fail`, error `SagaRollbackComplete` | 1: `PAYMENT_REFUNDED` |
 | D. Reused ID | Test A's input again, with the same `bookingId` | `Duplicate Booking`, error `DuplicateBooking` | 0. Test A's rows stay unchanged. |
+| E. Zero amount | `"amount": 0` | `Payment Fail`, error `PaymentError` | 0 |
+| R1. Large amount | `"amount": 1500` | `Fraud Rejected`, error `FraudRejected`. No payment row. | 0 |
+| R2. Limit amount | `"amount": 1000` | `Booking Success` | 1: `BOOKING_CONFIRMED` |
+| V. Too many attempts | Four runs with one `userId` within 10 minutes, each with a new `bookingId` | Runs 1 to 3: `Booking Success`. Run 4: `Fraud Rejected`. | 3: `BOOKING_CONFIRMED` |
 
 Start from this input for test A:
 
@@ -193,7 +206,7 @@ You can also choose **Start DLQ redrive** on the DLQ's page in the SQS console.
 
 ## The SAM template
 
-`template.yaml` describes the four tables, an SNS topic, the two notification queues, the five functions, and the state machine. The tables keep the names in step 2. The topic is named `TravelBookingEventsTopic-${Environment}`, not `TravelBookingAlerts`. The queues, the functions, and the state machine have an `-${Environment}` suffix. The template has no `TravelOutboxRelayFailures` queue, no `TravelBookingOpsAlerts` topic, and no EventBridge rule.
+`template.yaml` describes the five tables, an SNS topic, the two notification queues, the six functions, and the state machine. The tables keep the names in step 2. The topic is named `TravelBookingEventsTopic-${Environment}`, not `TravelBookingAlerts`. The queues, the functions, and the state machine have an `-${Environment}` suffix. The template has no `TravelOutboxRelayFailures` queue, no `TravelBookingOpsAlerts` topic, and no EventBridge rule.
 
 The table names have no suffix, so only one stage fits in each account and region. The `Environment` parameter's description still lists `dev`, `staging`, and `prod`.
 
