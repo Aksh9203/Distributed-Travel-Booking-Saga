@@ -71,11 +71,11 @@ class PaymentAmountTest {
     }
 
     @Test
-    void payDeclinesDecimalAboveLimit() {
-        RuntimeException e = assertThrows(RuntimeException.class,
-                () -> run("{\"bookingId\":\"bk-1\",\"userId\":\"u1\",\"amount\":1000.5}"));
-        assertEquals("Amount must not exceed 1000", e.getMessage());
-        verifyNoInteractions(dynamoDb);
+    void payAcceptsAmountOver1000() throws Exception {
+        // the 1000 limit is a risk rule now, checked by Assess Risk before payment
+        PaymentResponse response = run("{\"bookingId\":\"bk-1\",\"userId\":\"u1\",\"amount\":1000.5}");
+        assertEquals("SUCCESS", response.status);
+        assertEquals(0, response.amount.compareTo(new java.math.BigDecimal("1000.5")));
     }
 
     @Test
