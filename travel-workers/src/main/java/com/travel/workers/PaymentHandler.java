@@ -74,9 +74,6 @@ public class PaymentHandler implements RequestHandler<Map<String, Object>, Payme
 
         context.getLogger().log("Payment processing for: " + userId + ", bookingId: " + bookingId);
 
-        if (amount.compareTo(BigDecimal.valueOf(1000)) > 0) {
-            throw new RuntimeException("Amount must not exceed 1000");
-        }
         if (amount.signum() <= 0) {
             throw new RuntimeException("Amount must be greater than 0");
         }

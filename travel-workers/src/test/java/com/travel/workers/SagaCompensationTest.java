@@ -23,6 +23,8 @@ import software.amazon.awssdk.services.ses.model.SendEmailResponse;
 
 import java.io.File;
 import java.lang.reflect.InvocationTargetException;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.*;
 import java.util.stream.Collectors;
 
@@ -45,6 +47,9 @@ public class SagaCompensationTest {
     Context ctx;
     List<String> path;
     int executions;
+    RiskTableMock riskTable;
+    Instant clock = Instant.parse("2026-12-01T10:00:00Z"); // $$.Execution.StartTime of the next run()
+    Duration runSpacing = Duration.ofMinutes(11); // past the risk window by default, so tests with several runs stay under the limit
     Set<String> paymentConflicts = new HashSet<>(); // bookingIds whose PAY transaction DynamoDB cancels with TransactionConflict
 
     @BeforeEach
@@ -92,7 +97,9 @@ public class SagaCompensationTest {
         });
         ctx = mock(Context.class);
         when(ctx.getLogger()).thenReturn(mock(LambdaLogger.class));
-        handlers = Map.of("TravelPaymentFunction", new PaymentHandler(ddb),
+        riskTable = RiskTableMock.install(ddb);
+        handlers = Map.of("TravelRiskFunction", new RiskHandler(ddb),
+                "TravelPaymentFunction", new PaymentHandler(ddb),
                 "TravelFlightFunction", new FlightHandler(ddb),
                 "TravelHotelFunction", new HotelHandler(ddb));
     }
@@ -135,7 +142,7 @@ public class SagaCompensationTest {
      * Choice (IsPresent), Fail, Succeed. failures[state] = how many attempts of that state throw Lambda.ServiceException
      * before the handler runs. Retry and Catch match States.ALL or the error name: a Java exception's class name, as Lambda
      * reports it, or a LambdaError's name. The first matching retrier retries up to its MaxAttempts (default 3), then Catch
-     * runs. $$.Execution.Id is a new id per run(). shortcut: backoff is not slept, fine while no test measures time.
+     * runs. $$.Execution.Id is a new id per run(), and $$.Execution.StartTime is the clock, which each run() advances by runSpacing. shortcut: backoff is not slept, fine while no test measures time.
      * failAfterCommit[state] = how many attempts of that state run their handler (committing its writes) and then fail
      * with Sandbox.Timedout, like a function timeout after commit; failAfterCommit as a Set fails the first attempt only.
      * A missing ".$" path throws out of run(): States.Runtime fails the execution and no Catch can handle it.
@@ -152,6 +159,8 @@ public class SagaCompensationTest {
     String run(Map<String, Object> input, Map<String, Integer> failures, Map<String, Integer> failAfterCommit) throws Exception {
         ObjectNode data = M.valueToTree(input);
         String executionId = "arn:aws:states:us-east-1:000000000000:execution:TravelBookingSaga:run-" + (++executions);
+        String startTime = clock.toString();
+        clock = clock.plus(runSpacing);
         Map<String, Integer> remaining = new HashMap<>(failures);
         Map<String, Integer> remainingAfterCommit = new HashMap<>(failAfterCommit);
         String cur = asl.get("StartAt").asText();
@@ -170,6 +179,8 @@ public class SagaCompensationTest {
                 Map.Entry<String, JsonNode> e = it.next();
                 if (e.getKey().endsWith(".$") && e.getValue().asText().equals("$$.Execution.Id")) {
                     params.put(e.getKey().substring(0, e.getKey().length() - 2), executionId);
+                } else if (e.getKey().endsWith(".$") && e.getValue().asText().equals("$$.Execution.StartTime")) {
+                    params.put(e.getKey().substring(0, e.getKey().length() - 2), startTime);
                 } else if (e.getKey().endsWith(".$")) {
                     JsonNode v = at(data, e.getValue().asText());
                     if (v.isMissingNode()) throw new IllegalStateException("States.Runtime: " + e.getValue() + " in " + cur);
@@ -356,7 +367,7 @@ public class SagaCompensationTest {
         String r = run(input("d1", "Atlantis", 300), Map.of()); // would roll back and refund if it got past payment
         String why = outcome(r, "d1");
         assertEquals("FAILED(DuplicateBooking)", r, why);
-        assertEquals(List.of("Process Payment", "Duplicate Booking"), taskAndTerminalStates(), why);
+        assertEquals(List.of("Assess Risk", "Process Payment", "Duplicate Booking"), taskAndTerminalStates(), why);
         assertEquals(firstPayment, db.get("Travel_Payments").get("d1"), why);
         assertEquals("CONFIRMED", status("Travel_Flights", "d1"), why);
         assertEquals("CONFIRMED", status("Travel_Hotels", "d1"), why);
@@ -375,7 +386,7 @@ public class SagaCompensationTest {
 
     @Test
     void declinedPaymentLeavesBookingIdFree() throws Exception {
-        assertEquals("FAILED(PaymentError)", run(input("d3", "Paris", 2000), Map.of()));
+        assertEquals("FAILED(PaymentError)", run(input("d3", "Paris", 0), Map.of()));
         path.clear();
         String r = run(input("d3", "Paris", 200), Map.of());
         assertEquals("SUCCEEDED", r, outcome(r, "d3"));
@@ -401,7 +412,7 @@ public class SagaCompensationTest {
         String r = run(input("b4", "Paris", 200), Map.of());
         String why = outcome(r, "b4");
         assertEquals("SUCCEEDED", r, why);
-        assertEquals(List.of("Process Payment", "Book Flight", "Book Hotel", "Booking Success"), taskAndTerminalStates(), why);
+        assertEquals(List.of("Assess Risk", "Process Payment", "Book Flight", "Book Hotel", "Booking Success"), taskAndTerminalStates(), why);
         assertEquals("PAYMENT PROCESSED", status("Travel_Payments", "b4"), why);
         assertEquals("CONFIRMED", status("Travel_Flights", "b4"), why);
         assertEquals("CONFIRMED", status("Travel_Hotels", "b4"), why);
@@ -422,14 +433,73 @@ public class SagaCompensationTest {
     }
 
     @Test
-    void amountOver1000UndoesNothingAndFails() throws Exception {
+    void amountOver1000IsFraudRejectedBeforePayment() throws Exception {
         String r = run(input("b5", "Paris", 2000), Map.of());
         String why = outcome(r, "b5");
-        assertEquals("FAILED(PaymentError)", r, why);
-        assertEquals(List.of("Process Payment", "Undo Payment", "Payment Fail"), taskAndTerminalStates(), why);
+        assertEquals("FAILED(FraudRejected)", r, why);
+        assertEquals(List.of("Assess Risk", "Fraud Rejected"), taskAndTerminalStates(), why);
         assertEquals("<none>", status("Travel_Payments", "b5"), why);
+        assertEquals("<none>", status("Travel_Flights", "b5"), why);
+        assertEquals("<none>", status("Travel_Hotels", "b5"), why);
         assertEquals(List.of(), outboxEvents("b5"), why);
         assertEquals(0, emailsFor("b5").size(), why);
+    }
+
+    @Test
+    void amountOf1000Books() throws Exception {
+        String r = run(input("r2", "Paris", 1000), Map.of());
+        assertEquals("SUCCEEDED", r, outcome(r, "r2"));
+    }
+
+    @Test
+    void fourthRunByOneUserInTenMinutesIsFraudRejected() throws Exception {
+        runSpacing = Duration.ofMinutes(1);
+        for (String id : List.of("v1", "v2", "v3")) {
+            String r = run(input(id, "Paris", 200), Map.of());
+            assertEquals("SUCCEEDED", r, outcome(r, id));
+        }
+        String r = run(input("v4", "Paris", 200), Map.of());
+        String why = outcome(r, "v4");
+        assertEquals("FAILED(FraudRejected)", r, why);
+        assertEquals("<none>", status("Travel_Payments", "v4"), why);
+    }
+
+    @Test
+    void riskCheckFailingEveryAttemptEndsRiskCheckError() throws Exception {
+        String r = run(input("r3", "Paris", 200), Map.of("Assess Risk", PERMANENT));
+        String why = outcome(r, "r3");
+        assertEquals("FAILED(RiskCheckError)", r, why);
+        assertEquals(List.of("Assess Risk", "Risk Check Failed"), taskAndTerminalStates(), why);
+        assertEquals("<none>", status("Travel_Payments", "r3"), why);
+        assertTrue(riskTable.rows.isEmpty(), why);
+    }
+
+    @Test
+    void riskTableThrottledOnceIsRetriedAndBooks() throws Exception {
+        riskTable.failPuts = 1;
+        String r = run(input("r4", "Paris", 200), Map.of());
+        String why = outcome(r, "r4");
+        assertEquals("SUCCEEDED", r, why);
+        assertEquals(List.of("Assess Risk", "Process Payment"), taskAndTerminalStates().subList(0, 2), why);
+        assertEquals(1, riskTable.rows.size(), why);
+    }
+
+    @Test
+    void emptyUserIdIsFraudRejected() throws Exception {
+        Map<String, Object> in = input("r5", "Paris", 200);
+        in.put("userId", "");
+        String r = run(in, Map.of());
+        String why = outcome(r, "r5");
+        assertEquals("FAILED(FraudRejected)", r, why);
+        assertEquals("<none>", status("Travel_Payments", "r5"), why);
+    }
+
+    @Test
+    void zeroAmountStillEndsAtPaymentFail() throws Exception {
+        String r = run(input("r6", "Paris", 0), Map.of());
+        String why = outcome(r, "r6");
+        assertEquals("FAILED(PaymentError)", r, why);
+        assertEquals(List.of("Assess Risk", "Process Payment", "Undo Payment", "Payment Fail"), taskAndTerminalStates(), why);
     }
 
     @Test
@@ -450,7 +520,7 @@ public class SagaCompensationTest {
         String r = run(input("p2", "Paris", 200), Map.of(), Map.of("Process Payment", PERMANENT));
         String why = outcome(r, "p2");
         assertEquals("FAILED(PaymentError)", r, why);
-        assertEquals(List.of("Process Payment", "Undo Payment", "Payment Fail"), taskAndTerminalStates(), why);
+        assertEquals(List.of("Assess Risk", "Process Payment", "Undo Payment", "Payment Fail"), taskAndTerminalStates(), why);
         assertEquals("REFUNDED", status("Travel_Payments", "p2"), why);
         assertEquals(List.of("PAYMENT_COMPLETED", "PAYMENT_REFUNDED"), outboxEvents("p2"), why);
         List<SendEmailRequest> emails = emailsFor("p2");
@@ -471,7 +541,7 @@ public class SagaCompensationTest {
         String r = run(input("p3", "Atlantis", 300), Map.of());
         String why = outcome(r, "p3");
         assertEquals("FAILED(PaymentError)", r, why);
-        assertEquals(List.of("Process Payment", "Undo Payment", "Payment Fail"), taskAndTerminalStates(), why);
+        assertEquals(List.of("Assess Risk", "Process Payment", "Undo Payment", "Payment Fail"), taskAndTerminalStates(), why);
         assertEquals(firstPayment, db.get("Travel_Payments").get("p3"), why);
         assertEquals(firstEvents, outboxEvents("p3"), why);
     }
@@ -489,7 +559,7 @@ public class SagaCompensationTest {
         String r = run(input("b6", "Mars", 200), Map.of());
         String why = outcome(r, "b6");
         assertEquals("FAILED(SagaRollbackComplete)", r, why);
-        assertEquals(List.of("Process Payment", "Book Flight", "Undo Flight", "Refund Payment", "Saga Fail"),
+        assertEquals(List.of("Assess Risk", "Process Payment", "Book Flight", "Undo Flight", "Refund Payment", "Saga Fail"),
                 taskAndTerminalStates(), why);
         assertEquals("REFUNDED", status("Travel_Payments", "b6"), why);
         assertEquals("<none>", status("Travel_Flights", "b6"), why); // undoing a flight that was never booked writes nothing
@@ -501,7 +571,7 @@ public class SagaCompensationTest {
         String r = run(input("b7", "Atlantis", 200), Map.of());
         String why = outcome(r, "b7");
         assertEquals("FAILED(SagaRollbackComplete)", r, why);
-        assertEquals(List.of("Process Payment", "Book Flight", "Book Hotel", "Undo Hotel", "Undo Flight", "Refund Payment",
+        assertEquals(List.of("Assess Risk", "Process Payment", "Book Flight", "Book Hotel", "Undo Hotel", "Undo Flight", "Refund Payment",
                 "Saga Fail"), taskAndTerminalStates(), why);
         assertEquals("REFUNDED", status("Travel_Payments", "b7"), why);
         assertEquals("CANCELLED", status("Travel_Flights", "b7"), why);

@@ -99,6 +99,7 @@ public class HandlerActionTest {
             if (!"Task".equals(node.path("Type").asText())) continue;
             String resource = node.get("Resource").asText();
             String function = resource.substring(resource.lastIndexOf(':') + 1);
+            if (function.equals("TravelRiskFunction")) continue; // one job, no action field; RiskHandlerTest and SagaCompensationTest cover it
             String action = node.get("Parameters").get("action").asText();
             String key = function + " " + action;
 
