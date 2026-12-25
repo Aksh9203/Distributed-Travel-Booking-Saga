@@ -41,7 +41,7 @@ class RiskHandlerTest {
         return Instant.parse(T0).plus(offset).toString();
     }
 
-    private RiskResponse call(String userId, Object amount, String executionId, String startTime) {
+    private RiskResponse call(Object userId, Object amount, String executionId, String startTime) {
         Map<String, Object> in = new HashMap<>();
         in.put("userId", userId);
         in.put("amount", amount);
@@ -50,7 +50,7 @@ class RiskHandlerTest {
         return handler.handleRequest(in, context);
     }
 
-    private String rejection(String userId, Object amount, String executionId, String startTime) {
+    private String rejection(Object userId, Object amount, String executionId, String startTime) {
         return assertThrows(RiskRejectedException.class, () -> call(userId, amount, executionId, startTime)).getMessage();
     }
 
@@ -96,9 +96,15 @@ class RiskHandlerTest {
     }
 
     @Test
-    void startTimeWithAndWithoutMillisBothCount() {
+    void startTimeWithAndWithoutMillisAtBoundary() {
         call("u1", 200, "e1", "2026-12-01T10:00:00Z");
-        assertEquals(2, call("u1", 200, "e2", "2026-12-01T10:00:00.500Z").attemptsInWindow);
+        assertEquals(2, call("u1", 200, "e2", "2026-12-01T10:10:00.000Z").attemptsInWindow);
+        fresh();
+        call("u1", 200, "e1", "2026-12-01T10:00:00Z");
+        assertEquals(1, call("u1", 200, "e2", "2026-12-01T10:10:00.001Z").attemptsInWindow);
+        fresh();
+        call("u1", 200, "e1", "2026-12-01T10:00:00.001Z");
+        assertEquals(2, call("u1", 200, "e2", "2026-12-01T10:10:00Z").attemptsInWindow);
     }
 
     @Test
@@ -136,6 +142,14 @@ class RiskHandlerTest {
     void missingUserIdRejectedAndWritesNothing() {
         for (String blank : new String[] {null, "", "  "}) {
             assertEquals("missing userId", rejection(blank, 200, "e1", T0));
+        }
+        assertTrue(table.rows.isEmpty());
+    }
+
+    @Test
+    void nonStringUserIdRejectedAndWritesNothing() {
+        for (Object bad : new Object[] {101, true}) {
+            assertEquals("invalid userId", rejection(bad, 200, "e1", T0));
         }
         assertTrue(table.rows.isEmpty());
     }

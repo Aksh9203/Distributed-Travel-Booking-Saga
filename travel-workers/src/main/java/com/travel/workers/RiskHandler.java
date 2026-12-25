@@ -55,8 +55,10 @@ public class RiskHandler implements RequestHandler<Map<String, Object>, RiskResp
 
     @Override
     public RiskResponse handleRequest(Map<String, Object> input, Context context) {
-        String userId = (String) input.get("userId");
-        if (userId == null || userId.isBlank()) throw new RiskRejectedException("missing userId");
+        Object rawUserId = input.get("userId");
+        if (rawUserId == null) throw new RiskRejectedException("missing userId");
+        if (!(rawUserId instanceof String userId)) throw new RiskRejectedException("invalid userId");
+        if (userId.isBlank()) throw new RiskRejectedException("missing userId");
 
         // the run's own start time, not the Lambda clock, so a retry decides on the same window
         Instant start = Instant.parse((String) input.get("startTime"));
