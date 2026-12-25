@@ -495,6 +495,26 @@ public class SagaCompensationTest {
     }
 
     @Test
+    void numericUserIdIsFraudRejected() throws Exception {
+        Map<String, Object> in = input("r7", "Paris", 200);
+        in.put("userId", 101);
+        String r = run(in, Map.of());
+        String why = outcome(r, "r7");
+        assertEquals("FAILED(FraudRejected)", r, why);
+        assertEquals(List.of("Assess Risk", "Fraud Rejected"), taskAndTerminalStates(), why);
+        assertEquals("<none>", status("Travel_Payments", "r7"), why);
+        assertEquals(0, riskTable.putCalls, why);
+    }
+
+    @Test
+    void fraudRejectionIsNotRetried() throws Exception {
+        String r = run(input("r8", "Paris", 2000), Map.of());
+        String why = outcome(r, "r8");
+        assertEquals("FAILED(FraudRejected)", r, why);
+        assertEquals(1, riskTable.putCalls, why);
+    }
+
+    @Test
     void zeroAmountStillEndsAtPaymentFail() throws Exception {
         String r = run(input("r6", "Paris", 0), Map.of());
         String why = outcome(r, "r6");

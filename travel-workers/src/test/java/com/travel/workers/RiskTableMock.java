@@ -23,10 +23,13 @@ class RiskTableMock {
     public int failPuts;
     /** How many of the next query calls throw a throttle. */
     public int failQueries;
+    /** Total putItem calls received, including retries of the same key. */
+    public int putCalls;
 
     static RiskTableMock install(DynamoDbClient client) {
         RiskTableMock t = new RiskTableMock();
         when(client.putItem(any(PutItemRequest.class))).thenAnswer(inv -> {
+            t.putCalls++;
             if (t.failPuts-- > 0) throw throttle();
             Map<String, AttributeValue> item = inv.<PutItemRequest>getArgument(0).item();
             t.rows.put(item.get("user_id").s() + "|" + item.get("attempt_key").s(), new HashMap<>(item));

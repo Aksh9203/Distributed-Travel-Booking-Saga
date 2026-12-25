@@ -194,8 +194,12 @@ Resources:
       FunctionName: !Sub "TravelRiskFunction-${Environment}"
       Handler: com.travel.workers.RiskHandler::handleRequest
       Policies:
-        - DynamoDBCrudPolicy:
-            TableName: !Ref TravelRiskEventsTable
+        - Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:PutItem
+                - dynamodb:Query
+              Resource: !GetAtt TravelRiskEventsTable.Arn
 
   TravelPaymentFunction:
     Type: AWS::Serverless::Function
